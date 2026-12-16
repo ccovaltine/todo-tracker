@@ -891,8 +891,12 @@ window.addEventListener('load', async () => {
   App.state = (data && Array.isArray(data.roots)) ? data : migrateV1(data || {});
   if (!Array.isArray(App.state.pinboard)) App.state.pinboard = [];
   (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; normTags(n.children); } })(App.state.roots);
+  if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
+  if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
+  if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
   migrateLegacyNotes(App.state.roots);
   if (!App.digestDate) App.digestDate = todayStr();
   buildIndex();
+  Theme.applyById(App.state.settings.theme); Theme.init();
   bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); refresh();
 });

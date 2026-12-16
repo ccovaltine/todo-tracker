@@ -8,5 +8,8 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('file:saveAttachment', { name, mime, bytes: arrayBuffer }),
   openAttachment: (storedName) => ipcRenderer.invoke('file:openAttachment', storedName),
   revealAttachment: (storedName) => ipcRenderer.invoke('file:revealAttachment', storedName),
-  attachURL: (storedName) => 'attach://' + encodeURIComponent(storedName)
+  attachURL: (storedName) => 'attach://' + encodeURIComponent(storedName),
+  // 自绘标题栏颜色随主题更新
+  setTitleBarOverlay: (color, symbolColor) =>
+    ipcRenderer.invoke('win:titleBar', { color, symbolColor })
 });

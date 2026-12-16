@@ -7,6 +7,20 @@ const { pathToFileURL } = require('url');
 const DATA_FILE = () => path.join(app.getPath('userData'), 'data.json');
 const ATTACH_DIR = () => path.join(app.getPath('userData'), 'attachments');
 
+// 应用更名（事项追踪 → 迹序）：userData 目录随 productName 变化，首次启动时迁移旧数据
+// 注意 Electron 可能在 main.js 执行前就创建好新目录（缓存等），因此以 data.json 是否存在为准
+(function migrateOldDir() {
+  try {
+    const oldDir = path.join(app.getPath('appData'), '事项追踪');
+    const newDir = app.getPath('userData');
+    const oldData = path.join(oldDir, 'data.json');
+    const newData = path.join(newDir, 'data.json');
+    if (fs.existsSync(oldData) && !fs.existsSync(newData)) {
+      fs.cpSync(oldDir, newDir, { recursive: true });
+    }
+  } catch (e) { /* 迁移失败则按全新数据启动 */ }
+})();
+
 // ---- 数据持久化 ----
 function loadData() {
   try {
@@ -44,8 +58,11 @@ function createWindow() {
     height: 820,
     minWidth: 980,
     minHeight: 640,
-    title: '事项追踪',
+    title: '迹序',
     autoHideMenuBar: true,
+    // 自绘标题栏：隐藏系统标题栏，保留原生最小化/最大化/关闭按钮（随主题换色）
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#ffffff', symbolColor: '#1f2329', height: 34 },
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -76,6 +93,12 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('file:revealAttachment', (_e, storedName) => {
     shell.showItemInFolder(path.join(ATTACH_DIR(), path.basename(String(storedName))));
+  });
+  ipcMain.handle('win:titleBar', (e, { color, symbolColor }) => {
+    try {
+      const win = BrowserWindow.fromWebContents(e.sender);
+      if (win) win.setTitleBarOverlay({ color, symbolColor });
+    } catch (err) { /* 平台不支持时忽略 */ }
   });
 
   createWindow();

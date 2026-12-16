@@ -3,14 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' attach: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'">
-  <title>事项追踪</title>
+  <title>迹序</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <div id="titlebar">迹序</div>
   <div id="app">
     <!-- 侧边栏 -->
     <aside id="sidebar">
-      <div class="brand"><span class="logo">✓</span><span>事项追踪</span></div>
+      <div class="brand"><span class="logo">✓</span><span>迹序</span></div>
       <nav id="nav">
         <button class="nav-item active" data-view="today">
           <span class="nav-ico">☀</span><span class="nav-label">今日</span>
@@ -30,6 +31,7 @@
         </button>
       </nav>
       <div id="sidebar-foot">
+        <button id="theme-btn" title="切换 / 自定义主题">🎨 主题</button>
         <div id="stats"></div>
       </div>
     </aside>
@@ -81,5 +83,6 @@
   <div id="toast"></div>
   <script src="app.js"></script>
   <script src="detail.js"></script>
+  <script src="theme.js"></script>
 </body>
 </html>
