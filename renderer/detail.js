@@ -67,7 +67,7 @@ Detail.render = function (node) {
       </div>
       <div class="d-tags">
         <span class="d-tags-label">🏷 标签</span>
-        ${node.tags.map((t) => `<span class="tag-chip">${esc(t)}<button data-tagdel="${esc(t)}" title="移除标签">✕</button></span>`).join('')}
+        ${(node.tags || []).map((t) => `<span class="tag-chip">${esc(t)}<button data-tagdel="${esc(t)}" title="移除标签">✕</button></span>`).join('')}
         <input id="d-tag-add" type="text" placeholder="添加标签" maxlength="12">
       </div>
       <div class="d-actions">
@@ -182,6 +182,7 @@ Detail.bind = function (taskId) {
     e.preventDefault();
     const t = get(); if (!t) return;
     const v = tagAdd.value.trim();
+    t.tags = t.tags || [];
     if (v && !t.tags.includes(v)) {
       t.tags.push(v);
       addEvent(t, 'tag', `添加标签「${esc(v)}」`);
@@ -194,7 +195,7 @@ Detail.bind = function (taskId) {
     b.onclick = () => {
       const t = get(); if (!t) return;
       const v = b.dataset.tagdel;
-      t.tags = t.tags.filter((x) => x !== v);
+      t.tags = (t.tags || []).filter((x) => x !== v);
       addEvent(t, 'tag', `移除标签「${esc(v)}」`);
       save(); refresh(); Detail.render(t);
     };

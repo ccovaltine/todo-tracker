@@ -131,7 +131,7 @@ function makeNode(title, priority, dueDate) {
     status: 'active', completed: false, completedAt: null, archivedAt: null,
     highlight: false, dueDate: dueDate || '', parentId: null,
     createdAt: Date.now(), updatedAt: Date.now(),
-    children: [], events: [],
+    children: [], events: [], tags: [],
   };
 }
 
