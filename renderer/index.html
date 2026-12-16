@@ -24,6 +24,10 @@
           <span class="nav-ico">▤</span><span class="nav-label">已归档</span>
           <span class="nav-count" id="count-archived"></span>
         </button>
+        <button class="nav-item" data-view="digest">
+          <span class="nav-ico">🕘</span><span class="nav-label">动态</span>
+          <span class="nav-count" id="count-digest"></span>
+        </button>
       </nav>
       <div id="sidebar-foot">
         <div id="stats"></div>
@@ -46,18 +50,25 @@
         </div>
       </header>
 
-      <div id="quickadd">
-        <input id="qa-title" type="text" placeholder="添加新事项，回车快速创建…">
-        <select id="qa-priority" title="优先级">
-          <option value="0">高</option>
-          <option value="1" selected>中</option>
-          <option value="2">低</option>
-        </select>
-        <input id="qa-due" type="date" title="截止日期">
-        <button id="qa-btn">添加</button>
-      </div>
+      <div id="pinboard" class="hidden"></div>
 
       <div id="task-list"></div>
+
+      <div id="fab-wrap">
+        <div id="fab-panel" class="hidden">
+          <input id="qa-title" type="text" placeholder="新事项标题，回车添加…">
+          <div class="fab-row">
+            <select id="qa-priority" title="优先级">
+              <option value="0">高</option>
+              <option value="1" selected>中</option>
+              <option value="2">低</option>
+            </select>
+            <input id="qa-due" type="date" title="截止日期">
+            <button id="qa-btn">添加</button>
+          </div>
+        </div>
+        <button id="fab" title="添加新事项">＋</button>
+      </div>
     </main>
 
     <!-- 详情面板 -->

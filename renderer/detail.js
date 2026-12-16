@@ -2,12 +2,12 @@
 'use strict';
 
 const TL_CATS = [
-  { key: 'note',   label: '备注' },
-  { key: 'sub',    label: '分项动态' },
-  { key: 'status', label: '状态变更' },
-  { key: 'file',   label: '节点产物' },
   { key: 'attr',   label: '属性修改' },
+  { key: 'status', label: '状态变更' },
   { key: 'struct', label: '结构调整' },
+  { key: 'sub',    label: '分项动态' },
+  { key: 'file',   label: '节点产物' },
+  { key: 'note',   label: '备注' },
 ];
 function evCat(type) {
   if (type === 'note') return 'note';
@@ -65,11 +65,16 @@ Detail.render = function (node) {
         <input type="date" id="d-due" value="${node.dueDate}" title="截止日期">
         <button class="d-star ${node.highlight ? 'on' : ''}" id="d-star">${node.highlight ? '★' : '☆'} 高亮</button>
       </div>
+      <div class="d-tags">
+        <span class="d-tags-label">🏷 标签</span>
+        ${node.tags.map((t) => `<span class="tag-chip">${esc(t)}<button data-tagdel="${esc(t)}" title="移除标签">✕</button></span>`).join('')}
+        <input id="d-tag-add" type="text" placeholder="添加标签" maxlength="12">
+      </div>
       <div class="d-actions">
         <button class="btn primary" id="d-complete">${node.completed ? '↩ 恢复进行中' : '✓ 标记完成'}</button>
         ${node.status === 'archived'
           ? '<button class="btn warn" id="d-archive">↩ 移出归档</button>'
-          : '<button class="btn" id="d-archive">▤ 归档</button>'}
+          : node.parentId ? '' : '<button class="btn" id="d-archive">▤ 归档</button>'}
         ${node.children.length ? `<span class="kids-done">分项 ${doneKids}/${node.children.length}</span>` : ''}
         <button class="btn danger" id="d-del" style="margin-left:auto">删除</button>
       </div>
@@ -78,11 +83,13 @@ Detail.render = function (node) {
     <div class="d-scroll" id="d-scroll">
       <div class="tl-chips">
         <span class="tl-chips-label">时间轴</span>
-        ${TL_CATS.map((c) => `<button class="tl-chip ${App.tlFilter[c.key] ? 'on' : ''}" data-cat="${c.key}">${c.label}</button>`).join('')}
         <span class="tl-count">${visible.length} 条</span>
+        <div class="tl-chip-grid">
+          ${TL_CATS.map((c) => `<button class="tl-chip ${App.tlFilter[c.key] ? 'on' : ''}" data-cat="${c.key}">${c.label}</button>`).join('')}
+        </div>
       </div>
       <div class="timeline">
-        ${visible.length ? visible.slice().reverse().map(Detail.evHtml).join('')
+        ${visible.length ? visible.slice().reverse().map((ev, i, arr) => Detail.evHtml(ev, i === arr.length - 1)).join('')
           : '<div class="drop-hint" style="padding:20px 0">该分类下暂无动态（试试上方开关）</div>'}
         ${hiddenN ? `<div class="ev-restore">已隐藏 ${hiddenN} 条动态 · <button data-act="unhide-all">显示全部</button></div>` : ''}
       </div>
@@ -102,24 +109,29 @@ Detail.render = function (node) {
 };
 
 /* ---------- 时间轴节点 ---------- */
-Detail.evHtml = function (ev) {
+Detail.attachBodyHtml = function (ev) {
+  const url = window.api.attachURL(ev.file.storedName);
+  const s = esc(ev.file.storedName);
+  const links = `<span class="ev-link" data-stored="${s}">打开</span><span class="ev-link" data-stored="${s}" data-reveal="1" title="打开文件所在文件夹，可复制/另存">所在文件夹</span>`;
+  if ((ev.file.mime || '').startsWith('image/')) {
+    return `<div class="ev-imgs"><img src="${url}" data-stored="${s}" title="点击打开原图"></div>
+      <div class="ev-meta">${esc(ev.file.name)} · ${fmtSize(ev.file.size || 0)}</div>
+      <div class="ev-acts">${links}</div>`;
+  }
+  return `<div class="ev-acts"><span class="ev-file" data-stored="${s}">📄 ${esc(ev.file.name)} · ${fmtSize(ev.file.size || 0)}</span></div>
+    <div class="ev-acts">${links}</div>`;
+};
+
+Detail.evHtml = function (ev, isLast) {
   let bodyHtml = '';
   if (ev.type === 'note') {
     bodyHtml = `<div class="ev-card"><div class="ev-note-text" data-act="edit-note" data-evid="${ev.id}" title="点击编辑">${esc(ev.text)}</div></div>`;
   } else if (ev.type === 'attachment' && ev.file) {
-    const url = window.api.attachURL(ev.file.storedName);
-    const s = esc(ev.file.storedName);
-    const links = `<span class="ev-link" data-stored="${s}">打开</span><span class="ev-link" data-stored="${s}" data-reveal="1" title="打开文件所在文件夹，可复制/另存">所在文件夹</span>`;
-    bodyHtml = ((ev.file.mime || '').startsWith('image/')
-      ? `<div class="ev-imgs"><img src="${url}" data-stored="${s}" title="点击打开原图"></div>
-         <div class="ev-meta">${esc(ev.file.name)} · ${fmtSize(ev.file.size || 0)}</div>
-         <div class="ev-acts">${links}</div>`
-      : `<div class="ev-acts"><span class="ev-file" data-stored="${s}">📄 ${esc(ev.file.name)} · ${fmtSize(ev.file.size || 0)}</span></div>
-         <div class="ev-acts">${links}</div>`);
+    bodyHtml = Detail.attachBodyHtml(ev);
   } else {
     bodyHtml = `<div class="ev-title">${ev.text}</div>`;
   }
-  return `<div class="ev ${evCat(ev.type)}">
+  return `<div class="ev ${evCat(ev.type)}${isLast ? ' last' : ''}">
     <span class="ev-dot"></span>
     ${bodyHtml}
     <div class="ev-time">${fmtTs(ev.ts)}<button class="ev-hide" data-act="hide" data-evid="${ev.id}" title="隐藏此条动态">隐藏</button></div>
@@ -162,6 +174,31 @@ Detail.bind = function (taskId) {
     addEvent(t, t.highlight ? 'highlight-on' : 'highlight-off', t.highlight ? '设为高亮' : '取消高亮');
     save(); Detail.render(t); refresh();
   };
+
+  // 标签：回车添加，✕ 移除（记入时间轴“属性修改”类）
+  const tagAdd = document.getElementById('d-tag-add');
+  tagAdd.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const t = get(); if (!t) return;
+    const v = tagAdd.value.trim();
+    if (v && !t.tags.includes(v)) {
+      t.tags.push(v);
+      addEvent(t, 'tag', `添加标签「${esc(v)}」`);
+      save(); refresh(); Detail.render(t);
+    }
+    const ninput = document.getElementById('d-tag-add');
+    if (ninput) { ninput.value = ''; ninput.focus(); }
+  });
+  document.querySelectorAll('[data-tagdel]').forEach((b) => {
+    b.onclick = () => {
+      const t = get(); if (!t) return;
+      const v = b.dataset.tagdel;
+      t.tags = t.tags.filter((x) => x !== v);
+      addEvent(t, 'tag', `移除标签「${esc(v)}」`);
+      save(); refresh(); Detail.render(t);
+    };
+  });
   document.getElementById('d-complete').onclick = () => toggleComplete(taskId);
   const archBtn = document.getElementById('d-archive');
   if (archBtn) archBtn.onclick = () => setArchive(taskId, getTask(taskId).status !== 'archived');
