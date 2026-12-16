@@ -4,7 +4,6 @@
 const TL_CATS = [
   { key: 'attr',   label: '属性修改' },
   { key: 'status', label: '状态变更' },
-  { key: 'struct', label: '结构调整' },
   { key: 'sub',    label: '分项动态' },
   { key: 'file',   label: '节点产物' },
   { key: 'note',   label: '备注' },
@@ -14,8 +13,7 @@ function evCat(type) {
   if (type.startsWith('subtask')) return 'sub';
   if (['complete', 'reopen', 'archive', 'restore'].includes(type)) return 'status';
   if (type === 'attachment') return 'file';
-  if (type === 'move') return 'struct';
-  return 'attr'; // created/title/priority/due/highlight-*/update
+  return 'attr'; // created/title/priority/due/highlight-*/tag/update
 }
 
 const Detail = { taskId: null };
@@ -45,7 +43,7 @@ Detail.render = function (node) {
   while (e && e.parent) { path.unshift(e.parent.title); e = App.index.get(e.parent.id); }
   const crumb = path.length ? `<div class="d-crumb">${path.map(esc).join(' <i>›</i> ')} <i>›</i></div>` : '';
 
-  const visible = node.events.filter((ev) => ev.type !== 'today' && !ev.hidden && App.tlFilter[evCat(ev.type)]);
+  const visible = node.events.filter((ev) => ev.type !== 'today' && ev.type !== 'move' && !ev.hidden && App.tlFilter[evCat(ev.type)]);
   const hiddenN = node.events.filter((ev) => ev.hidden && App.tlFilter[evCat(ev.type)]).length;
   const doneKids = node.children.filter((k) => k.completed).length;
   const info = getInfo(node.id);

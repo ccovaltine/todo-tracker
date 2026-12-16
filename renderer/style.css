@@ -345,8 +345,6 @@ body { display: flex; flex-direction: column; }
 .ev.status .ev-dot::after { content: "✓"; }
 .ev.file .ev-dot { border-color: var(--p1); color: var(--p1); }
 .ev.file .ev-dot::after { content: "⧉"; }
-.ev.struct .ev-dot { border-color: var(--text-2); color: var(--text-2); }
-.ev.struct .ev-dot::after { content: "⇄"; }
 .ev-title { font-size: 13px; color: var(--text); line-height: 1.45; }
 .ev-title b { font-weight: 600; }
 .ev-time { font-size: 11px; color: var(--text-3); margin-top: 2px; }
@@ -504,6 +502,27 @@ body { display: flex; flex-direction: column; }
 .dg-task i { font-style: normal; color: var(--text-3); margin: 0 2px; }
 .dg-task b { color: var(--text-2); font-weight: 600; }
 .dg-task:hover b { color: var(--accent); }
+/* 动态三泳道：整行按全天时间自上而下对齐；每条泳道有自己的时间线，
+   事件挂在本泳道线上（圆点 + 延续线），其余泳道对应行留空 */
+.dg-heads {
+  display: grid; grid-template-columns: repeat(3, 1fr); padding: 0 0 8px 10px;
+  margin-bottom: 10px; border-bottom: 1px solid var(--border);
+}
+.dg-heads span { font-size: 12.5px; font-weight: 600; color: var(--text-2); text-align: center; }
+.dg-heads i { font-style: normal; font-weight: 400; font-size: 11px; color: var(--text-3); margin-left: 5px; }
+.dg-rail { position: relative; padding-left: 10px; }
+.dg-rail .ev { display: grid; grid-template-columns: repeat(3, 1fr); padding-left: 0; }
+.dg-rail .ev::before { display: none; } /* 不画共用左轨，改由各泳道整线承担 */
+.dg-cell { position: relative; min-width: 0; padding-left: 32px; }
+.dg-cell .ev-dot { left: 3px; }
+/* 各泳道自己的时间线：一条从上到下贯穿整块的完整竖线（圆点叠在线上），
+   位置 = 左内边距 10px + 泳道宽 ×n + 12.5px（与圆点圆心对齐） */
+.dg-rails { position: absolute; inset: 0; pointer-events: none; }
+.dg-rails i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--guide); }
+.dg-rails i:nth-child(1) { left: 22.5px; }
+.dg-rails i:nth-child(2) { left: calc((100% - 10px) / 3 + 22.5px); }
+.dg-rails i:nth-child(3) { left: calc((100% - 10px) * 2 / 3 + 22.5px); }
+.dg-empty { font-size: 12px; color: var(--text-3); padding: 8px 0 14px; }
 
 /* 右键菜单 */
 #ctx-menu {

@@ -12,7 +12,7 @@ const App = {
   archTag: null,               // 归档视图的标签筛选（null = 全部）
   addingChild: null,            // 正在为其创建分项的节点 id
   dragId: null,
-  tlFilter: { sub: true, status: true, file: true, attr: true, struct: true, note: true },
+  tlFilter: { sub: true, status: true, file: true, attr: true, note: true },
   _cmpDraft: null,              // 时间轴输入框草稿 {id, text}
   _saveTimer: null,
 };
@@ -103,14 +103,12 @@ function moveNode(dragId, targetId, mode) {
   if (mode === 'into') {
     node.parentId = tE.node.id;
     arr = tE.node.children; idx = arr.length;
-    addEvent(node, 'move', `移至「${esc(tE.node.title)}」之下`);
   } else {
     node.parentId = tE.parent ? tE.parent.id : null;
     arr = siblingArr(tE.parent);
     idx = arr.findIndex((x) => x.id === targetId);
     if (idx < 0) return false;
     if (mode === 'after') idx++;
-    addEvent(node, 'move', `调整顺序（${tE.parent ? `「${esc(tE.parent.title)}」内` : '顶层'}）`);
   }
   arr.splice(Math.min(idx, arr.length), 0, node);
   buildIndex(); save(); refresh(); Detail.render(node);
@@ -616,7 +614,7 @@ function digestItems() {
   function walk(n, path) {
     const p = path.concat(n.title);
     for (const ev of n.events) {
-      if (ev.type === 'today' || ev.hidden) continue;
+      if (ev.type === 'today' || ev.type === 'move' || ev.hidden) continue;
       if (dstr(new Date(ev.ts)) !== day) continue;
       items.push({ ev, node: n, path: p });
     }
@@ -641,13 +639,25 @@ function digestRowHtml({ ev, node, path }) {
   }
   const parentPath = path.slice(0, -1).map(esc).join(' <i>›</i> ');
   const hhmm = (ts) => { const d = new Date(ts); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+  const lane = dgColOf(ev); // 落位到哪条泳道（0..2），其余泳道此行留空
   return `<div class="ev ${evCat(ev.type)}">
-    <span class="ev-dot"></span>
-    <div class="dg-task" data-act="open" data-id="${node.id}" title="点击打开该事项">${parentPath ? parentPath + ' <i>›</i> ' : ''}<b>${esc(node.title)}</b></div>
-    ${body}
-    <div class="ev-time">${hhmm(ev.ts)}</div>
+    <div class="dg-cell" style="grid-column:${lane + 1}">
+      <span class="ev-dot"></span>
+      <div class="dg-task" data-act="open" data-id="${node.id}" title="点击打开该事项">${parentPath ? parentPath + ' <i>›</i> ' : ''}<b>${esc(node.title)}</b></div>
+      ${body}
+      <div class="ev-time">${hhmm(ev.ts)}</div>
+    </div>
   </div>`;
 }
+
+/* 动态泳道归类：0 任务变动（新建/属性） 1 记录沉淀（备注/节点产物） 2 状态（完成/恢复/归档） */
+function dgColOf(ev) {
+  const c = evCat(ev.type);
+  if (c === 'note' || c === 'file') return 1;
+  if (c === 'status') return 2;
+  return 0;
+}
+const DG_COLS = ['新建 / 属性', '备注 / 节点产物', '完成 / 状态变更'];
 
 function renderDigest() {
   const box = document.getElementById('task-list');
@@ -655,6 +665,7 @@ function renderDigest() {
   const all = digestItems();
   const cnt = (fn) => all.filter(fn).length;
   const stats = `共 ${all.length} 条 · 备注 ${cnt((i) => i.ev.type === 'note')} · 产物 ${cnt((i) => i.ev.type === 'attachment')} · 完成 ${cnt((i) => ['complete', 'subtask-done'].includes(i.ev.type))} · 新建 ${cnt((i) => i.ev.type === 'created')}`;
+  const counts = DG_COLS.map((_, i) => all.filter((it) => dgColOf(it.ev) === i).length);
   box.innerHTML = `
     <div class="dg-bar">
       <button class="dg-nav" data-dg="prev" title="前一天">‹</button>
@@ -667,9 +678,12 @@ function renderDigest() {
     <div class="tl-chips dg-chips">
       ${TL_CATS.map((c) => `<button class="tl-chip ${App.tlFilter[c.key] ? 'on' : ''}" data-cat="${c.key}">${c.label}</button>`).join('')}
     </div>
-    <div class="timeline">
-      ${all.length ? all.map(digestRowHtml).join('')
-        : '<div class="empty-hint">这一天没有动态（可切换日期，或检查上方分类开关）</div>'}
+    <div class="dg-heads">
+      ${DG_COLS.map((label, i) => `<span>${label}<i>${counts[i]}</i></span>`).join('')}
+    </div>
+    <div class="timeline dg-rail">
+      ${all.length ? '<div class="dg-rails"><i></i><i></i><i></i></div>' + all.map(digestRowHtml).join('')
+        : '<div class="dg-empty">这一天没有动态（可切换日期，或检查上方分类开关）</div>'}
     </div>`;
 }
 
@@ -747,7 +761,6 @@ function bindDnd() {
       if (n) {
         n.parentId = null;
         App.state.roots.push(n);
-        addEvent(n, 'move', '移至顶层');
         buildIndex(); save(); refresh(); Detail.render(n);
       }
     }
@@ -917,6 +930,12 @@ window.addEventListener('load', async () => {
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
   if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
   migrateLegacyNotes(App.state.roots);
+  (function stripMoveEvents(list) { // 调整顺序不再记入时间轴，顺带清掉历史遗留
+    for (const n of list) {
+      n.events = (n.events || []).filter((ev) => ev.type !== 'move');
+      stripMoveEvents(n.children || []);
+    }
+  })(App.state.roots);
   if (!App.digestDate) App.digestDate = todayStr();
   buildIndex();
   Theme.applyById(App.state.settings.theme); Theme.init();
