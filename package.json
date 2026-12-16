@@ -1,0 +1,13 @@
+{
+  "name": "todo-tracker",
+  "productName": "事项追踪",
+  "version": "1.0.0",
+  "description": "带时间轴追踪与归档的待办事项软件",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}

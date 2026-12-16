@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' attach: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>事项追踪</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <!-- 侧边栏 -->
+    <aside id="sidebar">
+      <div class="brand"><span class="logo">✓</span><span>事项追踪</span></div>
+      <nav id="nav">
+        <button class="nav-item active" data-view="today">
+          <span class="nav-ico">☀</span><span class="nav-label">今日</span>
+          <span class="nav-count" id="count-today"></span>
+        </button>
+        <button class="nav-item" data-view="active">
+          <span class="nav-ico">◔</span><span class="nav-label">进行中</span>
+          <span class="nav-count" id="count-active"></span>
+        </button>
+        <button class="nav-item" data-view="archived">
+          <span class="nav-ico">▤</span><span class="nav-label">已归档</span>
+          <span class="nav-count" id="count-archived"></span>
+        </button>
+      </nav>
+      <div id="sidebar-foot">
+        <div id="stats"></div>
+      </div>
+    </aside>
+
+    <!-- 主区域 -->
+    <main id="main">
+      <header id="main-header">
+        <h1 id="view-title">今日</h1>
+        <div class="toolbar">
+          <input id="search" type="search" placeholder="搜索事项…">
+          <select id="filter-priority">
+            <option value="">全部级别</option>
+            <option value="0">高优先级</option>
+            <option value="1">中优先级</option>
+            <option value="2">低优先级</option>
+          </select>
+          <button id="filter-highlight" class="chip" title="只看高亮事项">★ 高亮</button>
+        </div>
+      </header>
+
+      <div id="quickadd">
+        <input id="qa-title" type="text" placeholder="添加新事项，回车快速创建…">
+        <select id="qa-priority" title="优先级">
+          <option value="0">高</option>
+          <option value="1" selected>中</option>
+          <option value="2">低</option>
+        </select>
+        <input id="qa-due" type="date" title="截止日期">
+        <button id="qa-btn">添加</button>
+      </div>
+
+      <div id="task-list"></div>
+    </main>
+
+    <!-- 详情面板 -->
+    <aside id="detail">
+      <div id="detail-empty">← 点击任意主项或分项<br>查看时间轴与节点产物<br><br>提示：行尾 ＋ 可添加分项<br>拖拽可调整嵌套关系（最多 3 层）</div>
+      <div id="detail-body" class="hidden"></div>
+    </aside>
+  </div>
+  <div id="ctx-menu" class="hidden"></div>
+  <div id="toast"></div>
+  <script src="app.js"></script>
+  <script src="detail.js"></script>
+</body>
+</html>
