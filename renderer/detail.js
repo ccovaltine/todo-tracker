@@ -282,21 +282,6 @@ Detail.bind = function (taskId) {
       await Detail.uploadFiles(taskId, e.dataTransfer.files);
     }
   };
-
-  // 粘贴截图
-  Detail._pasteHandler = async (e) => {
-    if (!getTask(taskId)) return;
-    if (/INPUT|TEXTAREA/.test(document.activeElement.tagName) || document.activeElement.isContentEditable) return;
-    const items = e.clipboardData && e.clipboardData.items; if (!items) return;
-    const files = [];
-    for (const it of items) {
-      if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); }
-    }
-    if (files.length) { e.preventDefault(); await Detail.uploadFiles(taskId, files); }
-  };
-  document.removeEventListener('paste', Detail._prevPaste || (() => {}));
-  Detail._prevPaste = Detail._pasteHandler;
-  document.addEventListener('paste', Detail._pasteHandler);
 };
 
 /* ---------- 备注节点编辑 ---------- */
@@ -340,5 +325,7 @@ Detail.uploadFiles = async function (taskId, fileList) {
     }
   }
   Detail.render(getTask(taskId)); refresh();
+  const ta = document.getElementById('cmp-text'); // 粘贴/选图后焦点回到输入框，便于连续操作
+  if (ta) ta.focus();
   toast(`已添加 ${fileList.length} 个节点产物`);
 };

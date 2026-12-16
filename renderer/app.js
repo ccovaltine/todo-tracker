@@ -197,7 +197,7 @@ function todaySkip(id) {
 
 function todayAdd(id) {
   const n = getTask(id); if (!n) return;
-  if (n.completed) { toast('已完成的事项不会显示在今日视图'); return; }
+  if (n.completed && !doneToday(n)) { toast('已完成的事项不会显示在今日视图'); return; }
   if (inTodaySet(n)) { toast('已在今日事项中'); return; }
   // 清除自身及祖先链上的“今日不做”标记，使整条路径恢复显示
   n.todaySkip = false;
@@ -266,9 +266,15 @@ function computeTodayFlags() {
   }
   for (const r of App.state.roots) walk(r, false);
 }
-/* 属于今日集合：进行中、未完成、自身及祖先均未“今日不做” */
+/* 当日完成：今天标记完成的仍保留在今日视图（划线），隔天自动不再显示 */
+function doneToday(n) {
+  return n.status === 'active' && n.completed && !!n.completedAt
+    && dstr(new Date(n.completedAt)) === todayStr();
+}
+/* 属于今日集合：进行中、未完成（或当日完成）、自身及祖先均未“今日不做” */
 function inTodaySet(n) {
-  return n.status === 'active' && !n.completed && !n.todaySkip && !App._todayAncSkip.get(n.id);
+  return n.status === 'active' && !n.todaySkip && !App._todayAncSkip.get(n.id)
+    && (!n.completed || doneToday(n));
 }
 /* 是否渲染：自身或子孙在今日集合（已完成父项作为上下文展示） */
 function todayShow(n) { return inTodaySet(n) || n.children.some(todayShow); }
@@ -567,17 +573,33 @@ function bindPinboard() {
     if (App.dragId) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length) { e.preventDefault(); await addPinFiles(e.dataTransfer.files); }
   });
-  // Ctrl+V 粘贴图片：详情面板打开时优先给时间轴，否则进置顶区
+}
+
+/* ---------- Ctrl+V 粘贴截图的统一路由 ----------
+   焦点在哪个输入区，截图就进哪里：
+   1. 备注输入框（cmp-text）→ 当前事项时间轴（节点产物）
+   2. 置顶备忘输入框（pin-input）→ 置顶区
+   3. 无焦点输入：详情面板打开 → 时间轴；今日视图 → 置顶区
+   其他输入框（搜索/标签/标题…）不接管；纯文本粘贴交给浏览器默认行为 */
+function bindPaste() {
   document.addEventListener('paste', async (e) => {
-    if (App.view !== 'today' || Detail.taskId) return;
-    const ae = document.activeElement;
-    const inPin = ae && ae.id === 'pin-input';
-    const inOther = ae && (/INPUT|TEXTAREA/.test(ae.tagName) || ae.isContentEditable) && !inPin;
-    if (inOther) return;
-    const items = e.clipboardData && e.clipboardData.items; if (!items) return;
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
     const files = [];
     for (const it of items) if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); }
-    if (files.length) { e.preventDefault(); await addPinFiles(files); }
+    if (!files.length) return; // 无文件（纯文本）→ 默认行为
+    const ae = document.activeElement;
+    const inComposer = !!ae && ae.id === 'cmp-text';
+    const inPin = !!ae && ae.id === 'pin-input';
+    const inTextTarget = inComposer || inPin; // 图片的候选落点是文本输入框
+    if (!inTextTarget && ae && (/INPUT|TEXTAREA/.test(ae.tagName) || ae.isContentEditable)) return;
+    // 混合剪贴板（文字 + 图片）落在文本框内：按普通文本粘贴
+    if (inTextTarget && e.clipboardData.getData('text/plain')) return;
+    const target = inPin ? 'pin' : Detail.taskId ? 'detail' : App.view === 'today' ? 'pin' : null;
+    if (!target) return;
+    e.preventDefault();
+    if (target === 'detail') await Detail.uploadFiles(Detail.taskId, files);
+    else await addPinFiles(files);
   });
 }
 
@@ -898,5 +920,5 @@ window.addEventListener('load', async () => {
   if (!App.digestDate) App.digestDate = todayStr();
   buildIndex();
   Theme.applyById(App.state.settings.theme); Theme.init();
-  bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); refresh();
+  bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); bindPaste(); refresh();
 });
