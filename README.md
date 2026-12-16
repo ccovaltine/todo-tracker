@@ -75,6 +75,7 @@ npm start     # 或直接双击 启动.bat
 - 纯 Electron + 原生 JS，无前端框架依赖
 - **自绘标题栏**：`titleBarStyle: hidden` + Windows 原生 overlay 按钮，整条可拖动 / 双击最大化，配色经 IPC 随主题实时同步
 - **模块化主题**：全部颜色收敛为 CSS 变量全集，内置主题与用户自定义主题（存于 data.json）共用同一套应用引擎
+- **程序化图标**：`icon.py` 纯代码绘制（品牌蓝渐变方块 + 轨迹式对勾，4× 超采样抗锯齿），另内置竖向时间线 / 节点渐变 / 箭头等候选风格（`python icon.py candidates`）
 - 数据本地持久化：`data.json` 原子写入（先写临时文件再 rename）
 - 附件以原文件名存盘，通过自定义 `attach://` 协议安全加载（防目录穿越）
 - 渲染进程 `contextIsolation`，仅通过 preload 暴露白名单 IPC

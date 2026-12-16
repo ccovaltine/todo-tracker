@@ -59,6 +59,7 @@ function createWindow() {
     minWidth: 980,
     minHeight: 640,
     title: '迹序',
+    icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
     // 自绘标题栏：隐藏系统标题栏，保留原生最小化/最大化/关闭按钮（随主题换色）
     titleBarStyle: 'hidden',

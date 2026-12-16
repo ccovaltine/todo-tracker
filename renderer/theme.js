@@ -140,6 +140,7 @@ const Theme = {
     document.addEventListener('click', (e) => {
       const pop = document.getElementById('theme-pop');
       if (!pop || pop.classList.contains('hidden')) return;
+      if (!e.target.isConnected) return; // 目标元素已被弹层内部重渲染替换（如切菜单→编辑器），不算外部点击
       if (!pop.contains(e.target) && !btn.contains(e.target)) Theme.close();
     });
   },
