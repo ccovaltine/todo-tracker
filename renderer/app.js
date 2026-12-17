@@ -14,6 +14,7 @@ const App = {
   _sumState: null,             // 当日总结生成状态 {day, status: loading|noconf|error, msg}
   _sumTried: new Set(),        // 已自动尝试过生成的日期（防失败重试风暴）
   _sumFold: false,             // 总结悬浮框是否收起
+  _sumEdit: null,              // 正在手动编辑总结的日期（null = 非编辑态）
   _todayMark: null,            // 跨天检测
   archTag: null,               // 归档视图的标签筛选（null = 全部）
   addingChild: null,            // 正在为其创建分项的节点 id
@@ -797,6 +798,7 @@ async function generateSummary(day, force = false) {
     await window.api.summaryWrite(day, r.text).catch(() => {}); // 先落盘再更新内存，保证文件为准
     App.sums[day] = r.text;
     App._sumState = null;
+    App._sumEdit = null; // 重新生成的内容直接展示，退出编辑态
   } else {
     App._sumState = { day, status: 'error', msg: (r && r.error) || '调用失败' };
   }
@@ -815,13 +817,24 @@ function summaryBoxHtml(hasEvents) {
       ${cfg ? `<span class="dg-sum-src">· ${esc(cfg.source)}${cfg.model ? ' · ' + esc(cfg.model) : ''}</span>` : '<span class="dg-sum-src warn">· 未配置模型</span>'}
       <span style="flex:1"></span>
       <button class="dg-sum-btn" data-sum="cfg" title="配置模型 API">⚙</button>
+      ${sum != null ? `<button class="dg-sum-btn${App._sumEdit === day ? ' on' : ''}" data-sum="edit" title="手动编辑总结">✎</button>` : ''}
       ${sum != null ? '<button class="dg-sum-btn" data-sum="gen" title="重新生成">↻</button>' : ''}
       <button class="dg-sum-btn" data-sum="file" title="查看本地总结文件（summaries\日期.md）">📂</button>
       <button class="dg-sum-btn" data-sum="fold" title="${App._sumFold ? '展开' : '收起'}">${App._sumFold ? '▴' : '▾'}</button>
     </div>`;
   let body = '';
   if (!App._sumFold) {
-    if (st && st.status === 'loading') body = `<div class="dg-sum-body dim">正在生成当日总结…</div>`;
+    if (App._sumEdit === day && sum != null) {
+      body = `<div class="dg-sum-edit">
+        <textarea class="dg-sum-ta" spellcheck="false">${esc(sum)}</textarea>
+        <div class="dg-sum-ebar">
+          <span class="dg-sum-hint">Ctrl+Enter 保存 · Esc 取消</span>
+          <button class="dg-sum-btn" data-sum="edit-cancel">取消</button>
+          <button class="dg-sum-btn primary" data-sum="edit-save">保存</button>
+        </div>
+      </div>`;
+    }
+    else if (st && st.status === 'loading') body = `<div class="dg-sum-body dim">正在生成当日总结…</div>`;
     else if (st && st.status === 'noconf') body = `<div class="dg-sum-body dim">尚未配置模型 API。电脑上装有 CC-Switch 时会自动使用其当前配置的模型；也可点右侧 ⚙ 手动配置。<br><button class="dg-sum-btn primary" data-sum="cfg">⚙ 去配置</button></div>`;
     else if (st && st.status === 'error') body = `<div class="dg-sum-body dim">生成失败：${esc(st.msg || '')}<br><button class="dg-sum-btn primary" data-sum="gen">重试</button></div>`;
     else if (sum != null) body = `<div class="dg-sum-body">${esc(sum)}</div>`;
@@ -893,6 +906,20 @@ function closeLLMPop() {
   if (_llmKeyHandler) { document.removeEventListener('keydown', _llmKeyHandler); _llmKeyHandler = null; }
 }
 
+/* 保存手动编辑的总结：写回 md 文件（文件为准），再更新内存并退出编辑态 */
+async function saveSumEdit(day) {
+  const ta = document.querySelector('#dg-sum-wrap .dg-sum-ta');
+  if (!ta) return;
+  const text = ta.value.replace(/\s+$/, ''); // 去尾部空白，保留内部换行
+  if (!text.trim()) { toast('内容为空，未保存（想删除总结可直接删除对应 md 文件）'); return; }
+  const ok = await window.api.summaryWrite(day, text).catch(() => false);
+  if (ok === false) { toast('保存失败：无法写入 summaries 目录'); return; }
+  App.sums[day] = text;
+  App._sumEdit = null;
+  renderDigest();
+  toast('已保存到 ' + day + '.md');
+}
+
 function bindDigest() {
   const list = document.getElementById('task-list');
   // 底部总结悬浮框（不在滚动区内，单独委托）
@@ -904,6 +931,15 @@ function bindDigest() {
     else if (a === 'gen') { App._sumTried.add(App.digestDate); generateSummary(App.digestDate, true); }
     else if (a === 'cfg') openLLMPop(sb);
     else if (a === 'file') window.api.summaryReveal(App.digestDate).catch(() => {});
+    else if (a === 'edit') { App._sumEdit = App.digestDate; renderDigest(); setTimeout(() => { const ta = document.querySelector('#dg-sum-wrap .dg-sum-ta'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }); }
+    else if (a === 'edit-save') saveSumEdit(App.digestDate);
+    else if (a === 'edit-cancel') { App._sumEdit = null; renderDigest(); }
+  });
+  // 编辑态键盘：Ctrl+Enter 保存，Esc 取消
+  document.getElementById('dg-sum-wrap').addEventListener('keydown', (e) => {
+    if (!e.target.closest || !e.target.closest('.dg-sum-ta')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveSumEdit(App.digestDate); }
+    else if (e.key === 'Escape') { e.preventDefault(); App._sumEdit = null; renderDigest(); }
   });
   document.addEventListener('click', (e) => { // 配置弹层外部点击关闭
     const p = document.getElementById('llm-pop');

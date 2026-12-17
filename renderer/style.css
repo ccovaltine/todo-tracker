@@ -548,6 +548,18 @@ body { display: flex; flex-direction: column; }
   color: var(--text); white-space: pre-wrap; word-break: break-word; user-select: text;
 }
 .dg-sum-body.dim { color: var(--text-2); }
+/* 手动编辑总结 */
+.dg-sum-edit { padding: 8px 12px 10px; }
+.dg-sum-ta {
+  display: block; width: 100%; box-sizing: border-box; min-height: 120px; max-height: 40vh; resize: vertical;
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  font: 12.5px/1.7 inherit; font-family: inherit; color: var(--text);
+  background: var(--panel-2); outline: none; white-space: pre-wrap;
+}
+.dg-sum-ta:focus { border-color: var(--accent); }
+.dg-sum-ebar { display: flex; align-items: center; justify-content: flex-end; margin-top: 8px; }
+.dg-sum-hint { flex: 1; font-size: 11px; color: var(--text-3); }
+.dg-sum-btn.on { color: var(--accent); border-color: var(--accent); }
 .dg-sum-btn {
   border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2);
   border-radius: 6px; font-size: 12px; padding: 3px 10px; cursor: pointer; margin-left: 6px;
