@@ -163,7 +163,7 @@ function detach(id) {
 function makeNode(title, priority, dueDate) {
   return {
     id: uid(), title, note: '', priority: Number(priority) || 1,
-    status: 'active', completed: false, completedAt: null, archivedAt: null,
+    status: 'active', completed: false, completedAt: null, aborted: false, abortedAt: null, archivedAt: null,
     highlight: false, dueDate: dueDate || '', parentId: null,
     createdAt: Date.now(), updatedAt: Date.now(),
     children: [], events: [], tags: [],
@@ -197,8 +197,20 @@ function toggleComplete(id) {
   const t = getTask(id); if (!t) return;
   t.completed = !t.completed;
   t.completedAt = t.completed ? Date.now() : null;
+  if (t.completed) { t.aborted = false; t.abortedAt = null; } // 完成与放弃互斥
   addEvent(t, t.completed ? 'complete' : 'reopen', t.completed ? '标记完成' : '恢复进行中');
   save(); refresh(); Detail.render(t);
+}
+
+/* 放弃：未完成但综合考虑后无需再做，留痕可恢复（与完成互斥） */
+function toggleAbort(id) {
+  const t = getTask(id); if (!t) return;
+  t.aborted = !t.aborted;
+  t.abortedAt = t.aborted ? Date.now() : null;
+  if (t.aborted) { t.completed = false; t.completedAt = null; }
+  addEvent(t, t.aborted ? 'abort' : 'reopen', t.aborted ? '标记放弃（无需完成）' : '恢复进行中');
+  save(); refresh(); Detail.render(t);
+  toast(t.aborted ? '已标记放弃（留痕，可随时恢复）' : '已恢复进行中');
 }
 
 function setArchive(id, arch) {
@@ -235,6 +247,7 @@ function todaySkip(id) {
 function todayAdd(id) {
   const n = getTask(id); if (!n) return;
   if (n.completed && !doneToday(n)) { toast('已完成的事项不会显示在今日视图'); return; }
+  if (n.aborted && !abortedToday(n)) { toast('已放弃的事项不会显示在今日视图'); return; }
   if (inTodaySet(n)) { toast('已在今日事项中'); return; }
   // 清除自身及祖先链上的“今日不做”标记，使整条路径恢复显示
   n.todaySkip = false;
@@ -303,15 +316,19 @@ function computeTodayFlags() {
   }
   for (const r of App.state.roots) walk(r, false);
 }
-/* 当日完成：今天标记完成的仍保留在今日视图（划线），隔天自动不再显示 */
+/* 当日完成/当日放弃：今天标记的仍保留在今日视图（划线），隔天自动不再显示 */
 function doneToday(n) {
   return n.status === 'active' && n.completed && !!n.completedAt
     && dstr(new Date(n.completedAt)) === todayStr();
 }
-/* 属于今日集合：进行中、未完成（或当日完成）、自身及祖先均未“今日不做” */
+function abortedToday(n) {
+  return n.status === 'active' && n.aborted && !!n.abortedAt
+    && dstr(new Date(n.abortedAt)) === todayStr();
+}
+/* 属于今日集合：进行中、未完成未放弃（或当日完成/当日放弃）、自身及祖先均未“今日不做” */
 function inTodaySet(n) {
   return n.status === 'active' && !n.todaySkip && !App._todayAncSkip.get(n.id)
-    && (!n.completed || doneToday(n));
+    && ((!n.completed && !n.aborted) || doneToday(n) || abortedToday(n));
 }
 /* 是否渲染：自身或子孙在今日集合（已完成父项作为上下文展示） */
 function todayShow(n) { return inTodaySet(n) || n.children.some(todayShow); }
@@ -371,16 +388,16 @@ function rowHtml(n, level) {
   if (App.view === 'archived') acts.push(`<button class="t-ico" data-act="restore" data-id="${n.id}" title="移出归档">↩</button>`);
 
   let html = `
-  <div class="task p${n.priority} lvl${level} ${n.completed ? 'done' : ''} ${n.highlight ? 'hl' : ''} ${App.selectedId === n.id ? 'sel' : ''}"
+  <div class="task p${n.priority} lvl${level} ${n.completed ? 'done' : ''} ${n.aborted ? 'aborted' : ''} ${n.highlight ? 'hl' : ''} ${App.selectedId === n.id ? 'sel' : ''}"
        data-id="${n.id}" draggable="true" style="--ind:${(level - 1) * 22}px">
     ${kids.length ? `<button class="caret ${collapsed ? '' : 'open'}" data-act="fold" data-id="${n.id}">▸</button>` : '<span class="caret none"></span>'}
-    <button class="tick ${n.completed ? 'ok' : ''}" data-act="tick" data-id="${n.id}" title="完成/恢复">${n.completed ? '✓' : ''}</button>
+    <button class="tick ${n.completed ? 'ok' : ''} ${n.aborted ? 'abort' : ''}" data-act="tick" data-id="${n.id}" title="${n.aborted ? '已放弃 · 点击标记完成' : '完成/恢复'}">${n.completed ? '✓' : (n.aborted ? '⊘' : '')}</button>
     <div class="t-main" data-act="open" data-id="${n.id}">
       <div class="t-title">${esc(n.title)}</div>
       <div class="t-meta">${sub}${prog}${dueBadge(n)}
         ${hasNote ? '<span title="有备注">🗎</span>' : ''}
         ${atts ? `<span title="节点产物 ${atts} 个">📎 ${atts}</span>` : ''}
-        <span>${n.status === 'archived' ? `归档于 ${fmtTs(n.archivedAt)}` : `更新于 ${fmtTs(n.updatedAt)}`}</span>
+        <span>${n.status === 'archived' ? `归档于 ${fmtTs(n.archivedAt)}` : n.aborted ? `⊘ 放弃于 ${fmtTs(n.abortedAt)}` : `更新于 ${fmtTs(n.updatedAt)}`}</span>
       </div>
     </div>
     ${n.highlight ? '<span class="t-star" title="高亮">★</span>' : ''}
@@ -467,7 +484,7 @@ function renderSidebar() {
   (function walk(list) {
     for (const n of list) { all.push(n); if (n.status === 'active') act.push(n); walk(n.children); }
   })(App.state.roots);
-  const overdue = act.filter((n) => n.dueDate && n.dueDate < today && !n.completed).length;
+  const overdue = act.filter((n) => n.dueDate && n.dueDate < today && !n.completed && !n.aborted).length;
   const roots = App.state.roots.filter((r) => r.status === 'active').length;
   const todayN = App.state.roots.filter(todayShow).length; // 统一口径：只数顶层主项（今日视图实际展示的主项行数）
   document.getElementById('count-today').textContent = todayN;
@@ -785,10 +802,21 @@ async function generateSummary(day, force = false) {
     '以下是一名用户在待办事项应用「迹序」中某一天的全部工作动态记录，格式为「时间 [分类] 事项路径：内容」。',
     `日期：${day}`,
     '',
+    '分类语义（总结时必须严格遵守）：',
+    '- [分项动态] 新建/删除了子待办：仅表示「计划要做这件事」，绝不代表已经做了（例：「添加分项：推送到xx」= 计划稍后推送，实际尚未推送）',
+    '- [状态变更] 事项状态翻转：只有其中的「标记完成」才代表该项工作实际做完；「标记放弃」= 综合考虑后决定不做（未完成），属于决策记录，不算完成；「恢复进行中」表示重新打开',
+    '- [属性修改] 创建事项或调整标题/优先级/截止日期/标签等，属于规划与整理动作，不是执行',
+    '- [节点产物] 留存的截图/文件等工作产出',
+    '- [备注] 工作过程中写下的文字记录',
+    '',
     ...lines,
     '',
-    '请用中文对这一天的工作做简要总结：先用一句话概述当天主线，再分 3-5 条要点（完成的进展 / 关键记录与产出 / 值得跟进的遗留事项，没有则略过）。',
-    '直接输出总结正文（可用短横线列表），不要复述动态原文，不要客套话。',
+    '请用中文按以下固定结构输出总结（正文直接以【当日主线】开头；某段没有内容就整段省略，不要写「无」凑数）：',
+    '【当日主线】一句话概括当天工作主线。',
+    '【已完成 / 进展】实际完成的事项与取得的进展——仅限有「标记完成」事件或有明确产出记录的，每条一行以 - 开头。',
+    '【待完成 / 跟进】尚未完成、需要后续跟进的事项——当天新建的计划、进行中的工作、遗留问题，每条一行以 - 开头。',
+    '严禁把「新建待办」或「调整属性」表述为「完成了某事」：一项工作只有存在对应的「标记完成」事件才算完成；只有计划没有完成记录的事项，只能放在【待完成 / 跟进】段。',
+    '不要复述动态原文，不要客套话。',
   ].join('\n');
   if (prompt.length > 24000) prompt = prompt.slice(0, 24000) + '\n…（内容过长已截断）';
   let r;
@@ -1144,6 +1172,7 @@ function migrateV1(data) {
     const node = {
       id: t.id, title: t.title, note: t.note || '', priority: t.priority ?? 1,
       status: t.status || 'active', completed: !!t.completed, completedAt: t.completedAt || null,
+      aborted: !!t.aborted, abortedAt: t.abortedAt || null,
       archivedAt: t.archivedAt || null, highlight: !!t.highlight, dueDate: t.dueDate || '',
       parentId: null, createdAt: t.createdAt || Date.now(), updatedAt: t.updatedAt || Date.now(),
       children: [], events: t.events || [],
@@ -1183,7 +1212,7 @@ window.addEventListener('load', async () => {
   const data = await window.api.loadData();
   App.state = (data && Array.isArray(data.roots)) ? data : migrateV1(data || {});
   if (!Array.isArray(App.state.pinboard)) App.state.pinboard = [];
-  (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; normTags(n.children); } })(App.state.roots);
+  (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; n.aborted = !!n.aborted; n.abortedAt = n.abortedAt || null; normTags(n.children); } })(App.state.roots);
   if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
   // 当日总结改为按日期存独立本地文件（summaries\YYYY-MM-DD.md）；顺带迁移 data.json 里的旧缓存

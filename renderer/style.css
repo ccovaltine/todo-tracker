@@ -183,6 +183,17 @@ body { display: flex; flex-direction: column; }
 .task.p2 { border-left-color: var(--p2); }
 .task.lvl2 .t-title, .task.lvl3 .t-title { font-size: 13px; font-weight: 400; }
 .task.done .t-title { color: var(--text-3); text-decoration: line-through; }
+/* 放弃态：虚线删除线区别于完成（实线），灰底 ⊘ 标记 */
+.task.aborted .t-title {
+  color: var(--text-3); text-decoration: line-through;
+  text-decoration-style: dashed; text-decoration-color: var(--text-3);
+}
+.tick.abort { background: var(--text-3); border-color: var(--text-3); }
+.tick.abort:hover { background: var(--ok); border-color: var(--ok); }
+.d-title.aborted {
+  color: var(--text-3); text-decoration: line-through;
+  text-decoration-style: dashed; text-decoration-color: var(--text-3);
+}
 
 /* 层级参考竖线：L2 一条，L3 两条（贯穿行间距） */
 .task.lvl2::before, .task.lvl3::before {

@@ -11,7 +11,7 @@ const TL_CATS = [
 function evCat(type) {
   if (type === 'note') return 'note';
   if (type.startsWith('subtask')) return 'sub';
-  if (['complete', 'reopen', 'archive', 'restore'].includes(type)) return 'status';
+  if (['complete', 'reopen', 'archive', 'restore', 'abort'].includes(type)) return 'status';
   if (type === 'attachment') return 'file';
   return 'attr'; // created/title/priority/due/highlight-*/tag/update
 }
@@ -52,7 +52,7 @@ Detail.render = function (node) {
     <div class="d-head">
       ${crumb}
       <div class="d-title-row">
-        <div class="d-title" contenteditable="plaintext-only" id="d-title">${esc(node.title)}</div>
+        <div class="d-title ${node.aborted ? 'aborted' : ''}" contenteditable="plaintext-only" id="d-title">${esc(node.title)}</div>
         <button class="d-close" id="d-close" title="关闭">✕</button>
       </div>
       <div class="d-props">
@@ -70,6 +70,7 @@ Detail.render = function (node) {
       </div>
       <div class="d-actions">
         <button class="btn primary" id="d-complete">${node.completed ? '↩ 恢复进行中' : '✓ 标记完成'}</button>
+        <button class="btn" id="d-abort" title="未完成但无需再做，留痕可恢复">${node.aborted ? '↩ 撤销放弃' : '⊘ 标记放弃'}</button>
         ${node.status === 'archived'
           ? '<button class="btn warn" id="d-archive">↩ 移出归档</button>'
           : node.parentId ? '' : '<button class="btn" id="d-archive">▤ 归档</button>'}
@@ -200,6 +201,7 @@ Detail.bind = function (taskId) {
     };
   });
   document.getElementById('d-complete').onclick = () => toggleComplete(taskId);
+  document.getElementById('d-abort').onclick = () => toggleAbort(taskId);
   const archBtn = document.getElementById('d-archive');
   if (archBtn) archBtn.onclick = () => setArchive(taskId, getTask(taskId).status !== 'archived');
   document.getElementById('d-del').onclick = async () => {
