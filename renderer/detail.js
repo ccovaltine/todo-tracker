@@ -82,13 +82,15 @@ Detail.render = function (node) {
     <div class="d-scroll" id="d-scroll">
       <div class="tl-chips">
         <span class="tl-chips-label">时间轴</span>
+        <button class="tl-order ${App.state.settings.tlAsc ? 'asc' : ''}" data-act="tl-order"
+                title="切换时间轴排列方向">${App.state.settings.tlAsc ? '↑ 正序' : '↓ 逆序'}</button>
         <span class="tl-count">${visible.length} 条</span>
         <div class="tl-chip-grid">
           ${TL_CATS.map((c) => `<button class="tl-chip ${App.tlFilter[c.key] ? 'on' : ''}" data-cat="${c.key}">${c.label}</button>`).join('')}
         </div>
       </div>
       <div class="timeline">
-        ${visible.length ? visible.slice().reverse().map((ev, i, arr) => Detail.evHtml(ev, i === arr.length - 1)).join('')
+        ${visible.length ? (App.state.settings.tlAsc ? visible : visible.slice().reverse()).map((ev, i, arr) => Detail.evHtml(ev, i === arr.length - 1)).join('')
           : '<div class="drop-hint" style="padding:20px 0">该分类下暂无动态（试试上方开关）</div>'}
         ${hiddenN ? `<div class="ev-restore">已隐藏 ${hiddenN} 条动态 · <button data-act="unhide-all">显示全部</button></div>` : ''}
       </div>
@@ -105,6 +107,16 @@ Detail.render = function (node) {
     </div>
   `;
   Detail.bind(node.id);
+  // 正序模式默认定位到最新（面板每次渲染滚动都会重置，统一落到底部）
+  if (App.state.settings.tlAsc) Detail.scrollBottom();
+};
+
+/* 正序模式默认定位到最新：滚到时间轴底部 */
+Detail.scrollBottom = function () {
+  requestAnimationFrame(() => {
+    const sc = document.getElementById('d-scroll');
+    if (sc) sc.scrollTop = sc.scrollHeight;
+  });
 };
 
 /* ---------- 时间轴节点 ---------- */
@@ -211,7 +223,7 @@ Detail.bind = function (taskId) {
     if (ok) deleteNode(taskId);
   };
 
-  // 时间轴分类开关
+  // 时间轴分类开关 / 正逆序切换（持久化，全局生效）
   document.querySelectorAll('.tl-chip').forEach((chip) => {
     chip.onclick = () => {
       const k = chip.dataset.cat;
@@ -219,6 +231,12 @@ Detail.bind = function (taskId) {
       Detail.render(get());
     };
   });
+  document.querySelector('.tl-order').onclick = () => {
+    App.state.settings.tlAsc = !App.state.settings.tlAsc;
+    save();
+    Detail.render(get());
+    if (App.state.settings.tlAsc) Detail.scrollBottom(); // 切到正序时定位最新
+  };
 
   // 时间轴内操作（委托）：编辑备注 / 隐藏 / 恢复 / 打开附件
   document.getElementById('d-scroll').addEventListener('click', (e) => {

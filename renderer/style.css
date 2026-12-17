@@ -323,6 +323,14 @@ body { display: flex; flex-direction: column; }
   background: var(--panel); border-bottom: 1px solid var(--border); z-index: 2;
 }
 .tl-chips-label { font-size: 13px; font-weight: 600; color: var(--text-2); margin-right: 2px; }
+/* 时间轴正/逆序切换 */
+.tl-order {
+  font-size: 11px; border: 1px solid var(--border); border-radius: 20px;
+  padding: 3px 9px; color: var(--text-3); background: var(--panel);
+  margin-left: 6px; cursor: pointer;
+}
+.tl-order:hover { border-color: var(--accent); color: var(--accent); }
+.tl-order.asc { color: var(--accent); border-color: var(--accent); }
 .tl-chip {
   font-size: 11.5px; border: 1px solid var(--border); border-radius: 20px;
   padding: 3px 9px; color: var(--text-3); background: var(--panel);
