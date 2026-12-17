@@ -630,6 +630,7 @@ function bindPinboard() {
       if (v) {
         App.state.pinboard.push({ id: uid(), ts: Date.now(), type: 'text', text: v });
         App._pinDraft = '';
+        e.target.value = ''; // 先清旧输入框，避免 renderPinboard 按 prev.value 把刚提交的文本带回
         save(); renderPinboard();
         document.getElementById('pin-input').focus();
       }
