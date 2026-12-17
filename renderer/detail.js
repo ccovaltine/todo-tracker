@@ -129,10 +129,11 @@ Detail.evHtml = function (ev, isLast) {
   } else {
     bodyHtml = `<div class="ev-title">${ev.text}</div>`;
   }
+  const canDel = ev.type === 'note' || ev.type === 'attachment'; // 备注与产物为用户添加的内容，可删除
   return `<div class="ev ${evCat(ev.type)}${isLast ? ' last' : ''}">
     <span class="ev-dot"></span>
     ${bodyHtml}
-    <div class="ev-time">${fmtTs(ev.ts)}<button class="ev-hide" data-act="hide" data-evid="${ev.id}" title="隐藏此条动态">隐藏</button></div>
+    <div class="ev-time">${fmtTs(ev.ts)}<button class="ev-hide" data-act="hide" data-evid="${ev.id}" title="隐藏此条动态">隐藏</button>${canDel ? `<button class="ev-del" data-act="del" data-evid="${ev.id}" title="删除此条动态">删除</button>` : ''}</div>
   </div>`;
 };
 
@@ -201,10 +202,11 @@ Detail.bind = function (taskId) {
   document.getElementById('d-complete').onclick = () => toggleComplete(taskId);
   const archBtn = document.getElementById('d-archive');
   if (archBtn) archBtn.onclick = () => setArchive(taskId, getTask(taskId).status !== 'archived');
-  document.getElementById('d-del').onclick = () => {
+  document.getElementById('d-del').onclick = async () => {
     const t = get(); if (!t) return;
     const n = countDesc(t);
-    if (confirm(`确定删除「${t.title}」吗？${n ? `其 ${n} 个分项将一并删除。` : ''}时间轴与附件记录会一并删除。`)) deleteNode(taskId);
+    const ok = await uiConfirm(`确定删除「${t.title}」吗？\n${n ? `其 ${n} 个分项将一并删除。\n` : ''}时间轴与附件记录会一并删除。`, { okText: '删除', danger: true });
+    if (ok) deleteNode(taskId);
   };
 
   // 时间轴分类开关
@@ -227,6 +229,23 @@ Detail.bind = function (taskId) {
       if (a === 'hide') {
         const ev = t.events.find((x) => x.id === actEl.dataset.evid);
         if (ev) { ev.hidden = true; save(); Detail.render(t); }
+        return;
+      }
+      if (a === 'del') {
+        const ev = t.events.find((x) => x.id === actEl.dataset.evid);
+        if (!ev) return;
+        const doDel = () => {
+          if (ev.file && ev.file.storedName) {
+            window.api.deleteAttachment(ev.file.storedName); // 附件文件一并删除（storedName 全局唯一，无他处引用）
+          }
+          t.events = t.events.filter((x) => x.id !== ev.id);
+          save(); Detail.render(t); refresh(); // refresh 同步行内 📎/🗎 角标与动态计数
+          toast('已删除');
+        };
+        if (ev.type === 'attachment' && ev.file) {
+          uiConfirm(`删除节点产物「${ev.file.name}」？\n附件文件将一并从磁盘删除。`, { okText: '删除', danger: true })
+            .then((ok) => { if (ok) doDel(); });
+        } else doDel();
         return;
       }
       if (a === 'unhide-all') {

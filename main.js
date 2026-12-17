@@ -95,6 +95,9 @@ app.whenReady().then(() => {
   ipcMain.handle('file:revealAttachment', (_e, storedName) => {
     shell.showItemInFolder(path.join(ATTACH_DIR(), path.basename(String(storedName))));
   });
+  ipcMain.handle('file:deleteAttachment', (_e, storedName) => {
+    try { fs.unlinkSync(path.join(ATTACH_DIR(), path.basename(String(storedName)))); return true; } catch (e) { return false; }
+  });
   ipcMain.handle('win:titleBar', (e, { color, symbolColor }) => {
     try {
       const win = BrowserWindow.fromWebContents(e.sender);

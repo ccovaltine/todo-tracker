@@ -47,6 +47,36 @@ function toast(msg) {
   toast._t = setTimeout(() => el.classList.remove('show'), 1800);
 }
 
+/* ---------- 应用内异步确认弹窗 ----------
+   替代同步 confirm()：Electron 下同步对话框会阻塞渲染进程，
+   关闭后 Windows 原生焦点可能卡死（点击/输入失效），故全部改为不阻塞的应用内弹窗 */
+function uiConfirm(msg, opts = {}) {
+  return new Promise((resolve) => {
+    let ov = document.getElementById('confirm-ov');
+    if (!ov) { ov = document.createElement('div'); ov.id = 'confirm-ov'; document.body.appendChild(ov); }
+    ov.innerHTML = `
+      <div class="cf-box">
+        <div class="cf-msg">${esc(msg)}</div>
+        <div class="cf-bar">
+          <button class="cf-btn" data-r="0">取消</button>
+          <button class="cf-btn ${opts.danger ? 'danger' : 'primary'}" data-r="1">${esc(opts.okText || '确定')}</button>
+        </div>
+      </div>`;
+    ov.classList.add('show');
+    const done = (v) => {
+      ov.classList.remove('show');
+      document.removeEventListener('keydown', onKey);
+      resolve(v);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') done(false); };
+    document.addEventListener('keydown', onKey);
+    ov.querySelectorAll('.cf-btn').forEach((b) => { b.onclick = () => done(b.dataset.r === '1'); });
+    ov.onclick = (e) => { if (e.target === ov) done(false); };
+    const ok = ov.querySelector('.cf-btn.primary, .cf-btn.danger');
+    if (ok) ok.focus(); // 回车即确认
+  });
+}
+
 /* ---------- 持久化 ---------- */
 function save() {
   clearTimeout(App._saveTimer);
@@ -167,13 +197,15 @@ function toggleComplete(id) {
 function setArchive(id, arch) {
   const t = getTask(id); if (!t) return;
   if (arch && t.parentId) { toast('仅主项可归档（归档主项会连同其全部分项）'); return; }
+  const apply = () => {
+    if (arch) { t.status = 'archived'; t.archivedAt = Date.now(); addEvent(t, 'archive', `归档${countDesc(t) ? '（含分项）' : ''}`); }
+    else { t.status = 'active'; t.archivedAt = null; addEvent(t, 'restore', '从归档恢复'); }
+    save(); refresh(); Detail.render(t);
+    toast(arch ? '已归档' : '已恢复进行中');
+  };
   if (arch && !t.completed) {
-    if (!confirm(`「${t.title}」尚未标记完成，确定要归档吗？`)) return;
-  }
-  if (arch) { t.status = 'archived'; t.archivedAt = Date.now(); addEvent(t, 'archive', `归档${countDesc(t) ? '（含分项）' : ''}`); }
-  else { t.status = 'active'; t.archivedAt = null; addEvent(t, 'restore', '从归档恢复'); }
-  save(); refresh(); Detail.render(t);
-  toast(arch ? '已归档' : '已恢复进行中');
+    uiConfirm(`「${t.title}」尚未标记完成，确定要归档吗？`, { okText: '归档' }).then((ok) => { if (ok) apply(); });
+  } else apply();
 }
 
 function deleteNode(id) {

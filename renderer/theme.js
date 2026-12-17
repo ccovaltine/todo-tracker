@@ -140,6 +140,7 @@ const Theme = {
     document.addEventListener('click', (e) => {
       const pop = document.getElementById('theme-pop');
       if (!pop || pop.classList.contains('hidden')) return;
+      if (e.target.closest('#confirm-ov')) return; // 确认弹窗在弹层之上，点击不算外部
       if (!e.target.isConnected) return; // 目标元素已被弹层内部重渲染替换（如切菜单→编辑器），不算外部点击
       if (!pop.contains(e.target) && !btn.contains(e.target)) Theme.close();
     });
@@ -191,10 +192,12 @@ const Theme = {
       b.onclick = () => {
         const id = b.dataset.del;
         const t = Theme.byId(id);
-        if (!confirm(`删除自定义主题「${t.name}」？`)) return;
-        App.state.settings.themes = Theme.customs().filter((x) => x.id !== id);
-        if (Theme.activeId() === id) Theme.applyById('light');
-        save(); Theme._editing = null; Theme.renderMenu();
+        uiConfirm(`删除自定义主题「${t.name}」？`, { okText: '删除', danger: true }).then((ok) => {
+          if (!ok) return;
+          App.state.settings.themes = Theme.customs().filter((x) => x.id !== id);
+          if (Theme.activeId() === id) Theme.applyById('light');
+          save(); Theme._editing = null; Theme.renderMenu();
+        });
       };
     });
   },

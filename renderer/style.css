@@ -422,6 +422,12 @@ body { display: flex; flex-direction: column; }
 }
 .ev:hover .ev-hide { visibility: visible; }
 .ev-hide:hover { color: var(--danger); text-decoration: underline; }
+.ev-del {
+  font-size: 11px; color: var(--text-3); cursor: pointer; margin-left: 8px;
+  visibility: hidden; border: none; background: none; padding: 0;
+}
+.ev:hover .ev-del { visibility: visible; }
+.ev-del:hover { color: var(--danger); text-decoration: underline; }
 .ev-restore { font-size: 12px; color: var(--text-3); padding: 4px 0 0 12px; }
 .ev-restore button { color: var(--accent); font-size: 12px; }
 .ev-restore button:hover { text-decoration: underline; }
@@ -523,6 +529,29 @@ body { display: flex; flex-direction: column; }
 .dg-rails i:nth-child(2) { left: calc((100% - 10px) / 3 + 22.5px); }
 .dg-rails i:nth-child(3) { left: calc((100% - 10px) * 2 / 3 + 22.5px); }
 .dg-empty { font-size: 12px; color: var(--text-3); padding: 8px 0 14px; }
+
+/* 应用内确认弹窗（替代同步 confirm） */
+#confirm-ov {
+  position: fixed; inset: 0; z-index: 150; display: none;
+  align-items: center; justify-content: center;
+  background: rgba(15, 17, 23, .38);
+}
+#confirm-ov.show { display: flex; }
+.cf-box {
+  width: 340px; max-width: calc(100vw - 48px);
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  padding: 18px 18px 14px; box-shadow: 0 12px 32px rgba(0, 0, 0, .18);
+}
+.cf-msg { font-size: 13.5px; color: var(--text); line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+.cf-bar { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; }
+.cf-btn {
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 16px;
+  font-size: 13px; color: var(--text-2); background: var(--panel-2); cursor: pointer;
+}
+.cf-btn:hover { border-color: var(--text-3); color: var(--text); }
+.cf-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.cf-btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.cf-btn.primary:hover, .cf-btn.danger:hover { opacity: .88; }
 
 /* 右键菜单 */
 #ctx-menu {
