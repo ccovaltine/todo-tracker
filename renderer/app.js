@@ -9,6 +9,12 @@ const App = {
   search: '', pFilter: '', hlOnly: false,
   collapsed: { today: new Set(), active: new Set(), archived: new Set() }, // 各视图折叠互相独立
   digestDate: null,            // 动态视图查看的日期
+  _ccLLM: null,                // 自动检测到的 CC-Switch / Claude Code 模型配置
+  sums: {},                    // 当日总结缓存 {'YYYY-MM-DD': 正文}，持久化为 summaries\YYYY-MM-DD.md
+  _sumState: null,             // 当日总结生成状态 {day, status: loading|noconf|error, msg}
+  _sumTried: new Set(),        // 已自动尝试过生成的日期（防失败重试风暴）
+  _sumFold: false,             // 总结悬浮框是否收起
+  _todayMark: null,            // 跨天检测
   archTag: null,               // 归档视图的标签筛选（null = 全部）
   addingChild: null,            // 正在为其创建分项的节点 id
   dragId: null,
@@ -472,11 +478,27 @@ function renderSidebar() {
   document.getElementById('stats').innerHTML =
     `今日待办主项 <b>${todayN}</b> 项<br>逾期 <b>${overdue}</b> 项<br>进行中主项 <b>${roots}</b> · 分项 <b>${act.length - roots}</b>`;
 }
+let _sumSyncKey = '';
 function refresh() {
   computeTodayFlags();
-  if (App.view === 'digest') renderDigest(); else renderList();
+  if (App.view === 'digest') {
+    renderDigest();
+    const k = App.view + '|' + App.digestDate; // 进入动态视图或换日期时，以磁盘文件为准重读总结
+    if (k !== _sumSyncKey) { _sumSyncKey = k; syncSums(); }
+  }
+  else { renderList(); document.getElementById('dg-sum-wrap').classList.add('hidden'); }
   renderPinboard();
   renderSidebar();
+}
+
+/* 从磁盘重读全部总结（summaries\*.md）：外部删除/编辑文件后，回到应用即生效 */
+async function syncSums() {
+  const fresh = await window.api.summaryList().catch(() => null);
+  if (!fresh) return;
+  const day = App.digestDate;
+  const changed = App.sums[day] !== fresh[day];
+  App.sums = fresh;
+  if (changed && App.view === 'digest') renderDigest(); // 仅当日内容有变化才重绘，避免多余刷新
 }
 
 /* ---------- 置顶区（仅今日视图）：文字便签 / 粘贴图片 ---------- */
@@ -640,8 +662,8 @@ function shiftDay(day, delta) {
   return dstr(d);
 }
 
-function digestItems() {
-  const day = App.digestDate, q = App.search.toLowerCase();
+function digestItems(day = App.digestDate, raw = false) {
+  const q = raw ? '' : App.search.toLowerCase();
   const items = [];
   function walk(n, path) {
     const p = path.concat(n.title);
@@ -654,7 +676,7 @@ function digestItems() {
   }
   App.state.roots.forEach((r) => walk(r, []));
   return items.filter((it) => {
-    if (!App.tlFilter[evCat(it.ev.type)]) return false;
+    if (!raw && !App.tlFilter[evCat(it.ev.type)]) return false;
     if (q && !(it.node.title + ' ' + (it.ev.text || '')).toLowerCase().includes(q)) return false;
     return true;
   }).sort((a, b) => a.ev.ts - b.ev.ts);
@@ -716,11 +738,179 @@ function renderDigest() {
     <div class="timeline dg-rail">
       ${all.length ? '<div class="dg-rails"><i></i><i></i><i></i></div>' + all.map(digestRowHtml).join('')
         : '<div class="dg-empty">这一天没有动态（可切换日期，或检查上方分类开关）</div>'}
+    </div>
+    <div class="dg-sum-spacer"></div>`;
+  const wrap = document.getElementById('dg-sum-wrap');
+  wrap.innerHTML = summaryBoxHtml(all.length > 0);
+  wrap.classList.toggle('hidden', !wrap.innerHTML); // 无动态的日子不显示悬浮框
+  // 已结束的日期：首次查看且尚无总结 → 后台自动生成一次
+  if (all.length && App.digestDate < today && App.sums[App.digestDate] == null
+      && !App._sumTried.has(App.digestDate)) {
+    App._sumTried.add(App.digestDate);
+    generateSummary(App.digestDate);
+  }
+}
+
+/* ---------- LLM 当日总结（动态视图底部悬浮框）---------- */
+function llmCfg() {
+  // 配置统一由主进程 llm:detect 给出：手动 settings.json 优先，其次 CC-Switch / Claude Code
+  return App._ccLLM || null;
+}
+
+async function generateSummary(day, force = false) {
+  const rerender = () => { if (App.view === 'digest' && App.digestDate === day) renderDigest(); };
+  // 铁律：磁盘上已有该日的 md 文件时不访问 API（以文件为准回填内存）；
+  // 仅手动「↻ 重新生成 / 立即生成 / 总结今天」（force）允许覆盖
+  if (!force) {
+    const fresh = await window.api.summaryList().catch(() => null);
+    if (fresh) {
+      if (fresh[day] != null) { App.sums = fresh; rerender(); return; }
+      App.sums = Object.assign(App.sums, fresh); // 磁盘确认没有，顺带对齐内存后再生成
+    }
+  }
+  const cfg = llmCfg();
+  if (!cfg) { App._sumState = { day, status: 'noconf' }; rerender(); return; }
+  const items = digestItems(day, true);
+  if (!items.length) { App._sumState = { day, status: 'empty' }; rerender(); return; }
+  App._sumState = { day, status: 'loading' };
+  rerender();
+  const lines = items.slice(0, 300).map((it) => {
+    const d = new Date(it.ev.ts);
+    const cat = (TL_CATS.find((c) => c.key === evCat(it.ev.type)) || {}).label || it.ev.type;
+    const body = it.ev.type === 'attachment' ? `添加节点产物 ${(it.ev.file && it.ev.file.name) || ''}` : (it.ev.text || '');
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())} [${cat}] ${it.path.join(' › ')}：${body}`;
+  });
+  let prompt = [
+    '以下是一名用户在待办事项应用「迹序」中某一天的全部工作动态记录，格式为「时间 [分类] 事项路径：内容」。',
+    `日期：${day}`,
+    '',
+    ...lines,
+    '',
+    '请用中文对这一天的工作做简要总结：先用一句话概述当天主线，再分 3-5 条要点（完成的进展 / 关键记录与产出 / 值得跟进的遗留事项，没有则略过）。',
+    '直接输出总结正文（可用短横线列表），不要复述动态原文，不要客套话。',
+  ].join('\n');
+  if (prompt.length > 24000) prompt = prompt.slice(0, 24000) + '\n…（内容过长已截断）';
+  let r;
+  try { r = await window.api.llmSummarize({ base: cfg.base, key: cfg.key || '', model: cfg.model, prompt }); }
+  catch (e) { r = { error: e.message || String(e) }; }
+  if (r && r.text) {
+    await window.api.summaryWrite(day, r.text).catch(() => {}); // 先落盘再更新内存，保证文件为准
+    App.sums[day] = r.text;
+    App._sumState = null;
+  } else {
+    App._sumState = { day, status: 'error', msg: (r && r.error) || '调用失败' };
+  }
+  rerender();
+}
+
+function summaryBoxHtml(hasEvents) {
+  if (!hasEvents) return '';
+  const day = App.digestDate, today = todayStr();
+  const cfg = llmCfg();
+  const sum = App.sums[day];
+  const st = App._sumState && App._sumState.day === day ? App._sumState : null;
+  const head = `
+    <div class="dg-sum-head">
+      <span>✨</span><b>当日总结</b>
+      ${cfg ? `<span class="dg-sum-src">· ${esc(cfg.source)}${cfg.model ? ' · ' + esc(cfg.model) : ''}</span>` : '<span class="dg-sum-src warn">· 未配置模型</span>'}
+      <span style="flex:1"></span>
+      <button class="dg-sum-btn" data-sum="cfg" title="配置模型 API">⚙</button>
+      ${sum != null ? '<button class="dg-sum-btn" data-sum="gen" title="重新生成">↻</button>' : ''}
+      <button class="dg-sum-btn" data-sum="file" title="查看本地总结文件（summaries\日期.md）">📂</button>
+      <button class="dg-sum-btn" data-sum="fold" title="${App._sumFold ? '展开' : '收起'}">${App._sumFold ? '▴' : '▾'}</button>
     </div>`;
+  let body = '';
+  if (!App._sumFold) {
+    if (st && st.status === 'loading') body = `<div class="dg-sum-body dim">正在生成当日总结…</div>`;
+    else if (st && st.status === 'noconf') body = `<div class="dg-sum-body dim">尚未配置模型 API。电脑上装有 CC-Switch 时会自动使用其当前配置的模型；也可点右侧 ⚙ 手动配置。<br><button class="dg-sum-btn primary" data-sum="cfg">⚙ 去配置</button></div>`;
+    else if (st && st.status === 'error') body = `<div class="dg-sum-body dim">生成失败：${esc(st.msg || '')}<br><button class="dg-sum-btn primary" data-sum="gen">重试</button></div>`;
+    else if (sum != null) body = `<div class="dg-sum-body">${esc(sum)}</div>`;
+    else if (day < today) body = `<div class="dg-sum-body dim">尚未生成当日总结。<button class="dg-sum-btn primary" data-sum="gen">立即生成</button></div>`;
+    else body = `<div class="dg-sum-body dim">今天结束后将自动生成当日总结，也可现在生成：<button class="dg-sum-btn primary" data-sum="gen">总结今天</button></div>`;
+  }
+  return `<div class="dg-sum">${head}${body}</div>`;
+}
+
+/* 模型 API 配置弹层：锚定触发按钮（默认自上方弹出、右缘对齐，空间不足自动翻下方） */
+let _llmKeyHandler = null;
+function openLLMPop(trigger) {
+  let pop = document.getElementById('llm-pop');
+  if (!pop) { pop = document.createElement('div'); pop.id = 'llm-pop'; document.body.appendChild(pop); }
+  const det = App._ccLLM;
+  const v = (k) => (det ? det[k] : '') || '';
+  pop.innerHTML = `
+    <div class="llm-title">模型 API（用于当日总结）</div>
+    <div class="llm-note">${det
+      ? `当前使用 <b>${esc(det.source)}</b> 的配置（${esc(det.model || det.base)}）。保存后写入本应用的 <b>settings.json</b>（与 Claude Code 配置同构）并优先生效；全部清空保存则删除该文件、恢复自动检测。`
+      : '未检测到 CC-Switch / Claude Code 配置，可填写任意 Anthropic 兼容接口（保存到本应用的 settings.json，data.json 不含 API Key）。'}</div>
+    <label>接口地址 Base URL<input id="llm-base" type="text" placeholder="https://… " value="${esc(v('base'))}"></label>
+    <label>API Key<input id="llm-key" type="password" placeholder="sk-…" value="${esc(v('key'))}"></label>
+    <label>模型<input id="llm-model" type="text" placeholder="如 glm-5.3" value="${esc(v('model'))}"></label>
+    <div class="llm-bar">
+      <button class="cf-btn primary" id="llm-save">保存</button>
+      <button class="cf-btn" id="llm-cancel">取消</button>
+    </div>`;
+  pop.classList.remove('hidden');
+  // 锚定定位：参照触发按钮，优先上方弹出（触发器贴近视口底部），右缘对齐并夹在视口内
+  if (trigger && trigger.getBoundingClientRect) {
+    const r = trigger.getBoundingClientRect();
+    const gap = 8, w = pop.offsetWidth, h = pop.offsetHeight;
+    let top;
+    if (r.top - h - gap >= 8) top = r.top - h - gap;               // 上方空间足够 → 上弹
+    else if (r.bottom + h + gap <= innerHeight - 8) top = r.bottom + gap; // 否则下方
+    else top = Math.max(8, r.top - h - gap);                       // 都紧张 → 贴上方
+    const left = Math.min(Math.max(8, r.right - w), innerWidth - w - 8);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+  }
+  if (_llmKeyHandler) document.removeEventListener('keydown', _llmKeyHandler);
+  _llmKeyHandler = (e) => { if (e.key === 'Escape') closeLLMPop(); };
+  document.addEventListener('keydown', _llmKeyHandler);
+  const firstInput = pop.querySelector('#llm-base');
+  if (firstInput) firstInput.focus();
+  pop.querySelector('#llm-save').onclick = async () => {
+    const nv = {
+      base: pop.querySelector('#llm-base').value.trim(),
+      key: pop.querySelector('#llm-key').value.trim(),
+      model: pop.querySelector('#llm-model').value.trim(),
+    };
+    if ((nv.base && nv.key) || (!nv.base && !nv.key)) { // 成对填写 / 成对清空（清空 = 恢复自动检测）
+      const r = await window.api.llmWriteConfig(nv.base, nv.key, nv.model).catch((e) => ({ error: e.message || String(e) }));
+      if (!r || r.error) { toast('保存失败：' + ((r && r.error) || '未知错误')); return; }
+      App._ccLLM = await window.api.llmDetect().catch(() => null); // 立即生效
+      closeLLMPop();
+      if (App.view === 'digest') { App._sumTried.delete(App.digestDate); renderDigest(); }
+      toast(nv.base ? '已保存到 settings.json' : '已恢复自动检测');
+    } else {
+      toast('Base URL 与 API Key 需同时填写（或同时清空）');
+    }
+  };
+  pop.querySelector('#llm-cancel').onclick = closeLLMPop;
+}
+function closeLLMPop() {
+  const p = document.getElementById('llm-pop');
+  if (p) p.classList.add('hidden');
+  if (_llmKeyHandler) { document.removeEventListener('keydown', _llmKeyHandler); _llmKeyHandler = null; }
 }
 
 function bindDigest() {
   const list = document.getElementById('task-list');
+  // 底部总结悬浮框（不在滚动区内，单独委托）
+  document.getElementById('dg-sum-wrap').addEventListener('click', (e) => {
+    const sb = e.target.closest('[data-sum]');
+    if (!sb) return;
+    const a = sb.dataset.sum;
+    if (a === 'fold') { App._sumFold = !App._sumFold; renderDigest(); }
+    else if (a === 'gen') { App._sumTried.add(App.digestDate); generateSummary(App.digestDate, true); }
+    else if (a === 'cfg') openLLMPop(sb);
+    else if (a === 'file') window.api.summaryReveal(App.digestDate).catch(() => {});
+  });
+  document.addEventListener('click', (e) => { // 配置弹层外部点击关闭
+    const p = document.getElementById('llm-pop');
+    if (!p || p.classList.contains('hidden')) return;
+    if (!e.target.isConnected) return;
+    if (!p.contains(e.target) && !e.target.closest('[data-sum="cfg"]')) closeLLMPop();
+  });
   list.addEventListener('click', (e) => {
     if (App.view !== 'digest') return;
     const att = e.target.closest('[data-stored]');
@@ -960,6 +1150,17 @@ window.addEventListener('load', async () => {
   (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; normTags(n.children); } })(App.state.roots);
   if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
+  // 当日总结改为按日期存独立本地文件（summaries\YYYY-MM-DD.md）；顺带迁移 data.json 里的旧缓存
+  App.sums = (await window.api.summaryList().catch(() => null)) || {};
+  const oldSums = App.state.digestSums;
+  if (oldSums && typeof oldSums === 'object' && Object.keys(oldSums).length) {
+    for (const [d, t] of Object.entries(oldSums)) {
+      if (t && App.sums[d] == null) { App.sums[d] = t; window.api.summaryWrite(d, t).catch(() => {}); }
+    }
+    delete App.state.digestSums;
+    save();
+  }
+  if (App.state.settings.llm) { delete App.state.settings.llm; save(); } // 旧版遗留的 LLM 配置已独立为 settings.json
   if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
   migrateLegacyNotes(App.state.roots);
   (function stripMoveEvents(list) { // 调整顺序不再记入时间轴，顺带清掉历史遗留
@@ -972,4 +1173,25 @@ window.addEventListener('load', async () => {
   buildIndex();
   Theme.applyById(App.state.settings.theme); Theme.init();
   bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); bindPaste(); refresh();
+
+  // 自动检测 CC-Switch / Claude Code 的模型配置（用户未手动配置时使用）
+  window.api.llmDetect().then((d) => {
+    App._ccLLM = d;
+    if (App.view === 'digest') renderDigest();
+  }).catch(() => {});
+  // 回到应用窗口时以磁盘为准重读总结（覆盖在资源管理器里删除/编辑 md 的场景）
+  window.addEventListener('focus', () => { if (App.view === 'digest') syncSums(); });
+  // 跨天时自动为刚结束的一天生成总结（应用保持打开的场景）
+  App._todayMark = todayStr();
+  setInterval(() => {
+    const t = todayStr();
+    if (t === App._todayMark) return;
+    const yest = shiftDay(App._todayMark, -1);
+    App._todayMark = t;
+    if (App.sums[yest] == null && digestItems(yest, true).length) {
+      App._sumTried.add(yest);
+      generateSummary(yest);
+    }
+    refresh();
+  }, 30000);
 });

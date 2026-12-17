@@ -529,6 +529,50 @@ body { display: flex; flex-direction: column; }
 .dg-rails i:nth-child(2) { left: calc((100% - 10px) / 3 + 22.5px); }
 .dg-rails i:nth-child(3) { left: calc((100% - 10px) * 2 / 3 + 22.5px); }
 .dg-empty { font-size: 12px; color: var(--text-3); padding: 8px 0 14px; }
+/* LLM 当日总结：动态视图底部悬浮框（锚定在主区域，不随内容滚动） */
+#dg-sum-wrap { position: absolute; left: 22px; right: 22px; bottom: 16px; z-index: 8; pointer-events: none; }
+.dg-sum {
+  pointer-events: auto; display: flex; flex-direction: column; overflow: hidden;
+  max-height: 34vh; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: 0 6px 22px rgba(31, 35, 41, .12);
+}
+.dg-sum-head {
+  display: flex; align-items: center; gap: 8px; padding: 9px 14px; flex: none;
+  border-bottom: 1px solid var(--border); font-size: 13px; color: var(--text);
+}
+.dg-sum-head b { font-weight: 600; }
+.dg-sum-src { font-size: 11px; color: var(--text-3); }
+.dg-sum-src.warn { color: var(--p1); }
+.dg-sum-body {
+  padding: 10px 14px 12px; overflow-y: auto; font-size: 13px; line-height: 1.75;
+  color: var(--text); white-space: pre-wrap; word-break: break-word; user-select: text;
+}
+.dg-sum-body.dim { color: var(--text-2); }
+.dg-sum-btn {
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2);
+  border-radius: 6px; font-size: 12px; padding: 3px 10px; cursor: pointer; margin-left: 6px;
+}
+.dg-sum-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.dg-sum-btn:hover { opacity: .85; }
+.dg-sum-spacer { height: 170px; }
+/* 模型 API 配置弹层 */
+#llm-pop {
+  /* 锚定触发按钮定位（openLLMPop 动态计算 left/top）：默认自按钮上方弹出，右缘对齐 */
+  position: fixed; left: 0; top: 0; width: 320px; z-index: 130;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  padding: 14px; box-shadow: 0 10px 30px rgba(0, 0, 0, .16);
+}
+#llm-pop.hidden { display: none; }
+.llm-title { font-size: 13.5px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
+.llm-note { font-size: 12px; color: var(--text-3); line-height: 1.6; margin-bottom: 10px; }
+#llm-pop label { display: block; font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
+#llm-pop input {
+  display: block; width: 100%; margin-top: 4px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+  font-size: 12.5px; background: var(--panel-2); color: var(--text); outline: none;
+}
+#llm-pop input:focus { border-color: var(--accent); }
+.llm-bar { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
 
 /* 应用内确认弹窗（替代同步 confirm） */
 #confirm-ov {
