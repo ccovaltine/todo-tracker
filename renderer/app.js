@@ -531,8 +531,14 @@ async function syncSums() {
 }
 
 /* ---------- 置顶区（仅今日视图）：文字便签 / 粘贴图片 ---------- */
+/* 便签时间戳：今天 → HH:MM；往年 → YYYY年M月D日；今年非今天 → M月D日 */
+function pinTime(ts) {
+  const d = new Date(ts), n = new Date();
+  if (d.toDateString() === n.toDateString()) return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  const md = (d.getMonth() + 1) + '月' + d.getDate() + '日';
+  return d.getFullYear() === n.getFullYear() ? md : d.getFullYear() + '年' + md;
+}
 function pinHtml(p) {
-  const hm = (ts) => { const d = new Date(ts); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); };
   if (p.type === 'image' && p.file) {
     const sz = ['l', 'm', 's'].includes(p.size) ? p.size : 'l'; // 默认大＝满列宽（与文字便签等宽）
     return `<div class="pin img${sz === 'l' ? '' : ' ' + sz}" data-pid="${p.id}">
@@ -552,15 +558,26 @@ function pinHtml(p) {
   }
   const c = Math.max(0, Math.min(5, p.color | 0)); // 便签纸色（5=默认灰）
   return `<div class="pin text c${c}" data-pid="${p.id}">
-    <div class="pin-text">${esc(p.text)}</div>
+    <div class="pin-text" title="双击编辑">${esc(p.text)}</div>
     <div class="pin-foot">
       <span class="pin-pal" title="换个颜色">${[5, 0, 1, 2, 3, 4].map((i) =>
         `<button type="button" class="pdot p${i}${i === c ? ' on' : ''}" data-pcolor="${i}" data-pid="${p.id}" title="换这个颜色"></button>`).join('')}</span>
-      <span class="pin-meta">${hm(p.ts)}</span>
+      <span class="pin-meta" title="内容最后更新时间">${pinTime(p.ts)}</span>
     </div>
     <button type="button" class="pin-drag" data-pid="${p.id}" title="拖动调整位置">⠿</button>
     <button class="pin-del" data-del="${p.id}" title="删除">✕</button>
   </div>`;
+}
+
+// 便签输入框随内容自动长高（textarea：快速记录 / 双击就地编辑共用）；超过上限后在框内滚动
+function pinAutoGrow(el) {
+  if (!el) return;
+  const ph = el.placeholder; // 空框时 placeholder 换行也会计入 scrollHeight，测量时先摘掉
+  if (ph) el.placeholder = '';
+  el.style.height = 'auto';
+  const h = Math.min(el.scrollHeight, 160); // 上限约 7 行，再长框内滚动
+  if (ph) el.placeholder = ph;
+  el.style.height = h + 'px';
 }
 
 function renderPinboard() {
@@ -571,6 +588,12 @@ function renderPinboard() {
   const draft = App._pinDraft || '';
   const hadFocus = prev && document.activeElement === prev;
   const pins = App.state.pinboard || [];
+  // 输入框＝瀑布流第一张卡（Keep/Things 式“在哪输入就在哪落地”）：敲回车后新便签正好占住此位
+  const inputCard = App._pinOpen ? `
+    <div class="pin-input-wrap">
+      <span class="pin-input-ico">✎</span>
+      <textarea id="pin-input" rows="1" placeholder="记一条备忘 · 回车保存 · Shift+Enter 换行 · Esc 收起">${esc(draft)}</textarea>
+    </div>` : '';
   wrap.innerHTML = `
     <div class="pin-head">
       <span class="pin-title">📌 置顶备忘</span>
@@ -579,16 +602,13 @@ function renderPinboard() {
         title="记一条文字便签（新便签沿用上次使用的颜色）">${draft ? '✎ 继续写草稿' : '＋ 备忘'}</button>
       <button class="pin-add" id="pin-img-btn" title="选择图片（也可直接 Ctrl+V 粘贴或拖拽到此处）">＋ 图片</button>
     </div>
-    ${pins.length ? `<div class="pin-list">${pins.map(pinHtml).join('')}</div>` : ''}
-    ${App._pinOpen ? `
-    <div class="pin-input-wrap">
-      <span class="pin-input-ico">✎</span>
-      <input id="pin-input" type="text" value="${esc(draft)}"
-        placeholder="回车保存 · Esc 收起">
-    </div>` : ''}
+    ${(pins.length || App._pinOpen) ? `<div class="pin-list">${inputCard}${pins.map(pinHtml).join('')}</div>` : ''}
     <input type="file" id="pin-file" multiple class="hidden">`;
   const inp = document.getElementById('pin-input');
-  if (inp && hadFocus) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  if (inp) {
+    pinAutoGrow(inp); // 回填草稿时也按内容撑高
+    if (hadFocus) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  }
 }
 
 async function addPinFiles(files) {
@@ -625,7 +645,7 @@ function bindPinboard() {
       if (p) { p.color = Number(dot.dataset.pcolor); App._pinColor = p.color; save(); renderPinboard(); }
       return;
     }
-    if (e.target.closest('#pin-add-btn')) { App._pinOpen = true; renderPinboard(); const i = document.getElementById('pin-input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } return; }
+    if (e.target.closest('#pin-add-btn')) { App._pinOpen = true; renderPinboard(); const i = document.getElementById('pin-input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); i.scrollIntoView({ block: 'nearest' }); } return; } // renderPinboard 内已按草稿撑高
     if (e.target.closest('#pin-img-btn')) { document.getElementById('pin-file').click(); return; }
     const isz = e.target.closest('[data-isz]');
     if (isz) { // 图片三档尺寸（大＝满列宽）
@@ -640,11 +660,12 @@ function bindPinboard() {
     if (e.target.id === 'pin-file') { await addPinFiles(e.target.files); e.target.value = ''; }
   });
   wrap.addEventListener('input', (e) => {
-    if (e.target.id === 'pin-input') App._pinDraft = e.target.value;
+    if (e.target.id === 'pin-input') { App._pinDraft = e.target.value; pinAutoGrow(e.target); }
   });
   wrap.addEventListener('keydown', (e) => {
     if (e.target.id !== 'pin-input') return;
-    if (e.key === 'Enter') {
+    // Shift+Enter 换行（多行便签）；输入法选词回车（isComposing）不误触发保存
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       const v = e.target.value.trim();
       if (v) {
@@ -661,6 +682,37 @@ function bindPinboard() {
       renderPinboard();
     }
   });
+  // 双击文字便签就地编辑：回车/失焦保存并刷新时间戳（＝内容最后更新时间），Esc 取消
+  // textarea 按原内容自动撑高，多行便签不会塌成单行；Shift+Enter 换行
+  wrap.addEventListener('dblclick', (e) => {
+    const txt = e.target.closest('.pin-text');
+    if (!txt) return;
+    e.preventDefault();
+    const card = txt.closest('.pin');
+    const p = App.state.pinboard.find((x) => x.id === card.dataset.pid);
+    if (!p) return;
+    const inp = document.createElement('textarea');
+    inp.rows = 1; inp.value = p.text; inp.className = 'pin-edit';
+    txt.replaceWith(inp);
+    pinAutoGrow(inp);
+    inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+    let closed = false;
+    const done = (commit) => {
+      if (closed) return; closed = true;
+      if (commit) {
+        const v = inp.value.trim();
+        if (v && v !== p.text) { p.text = v; p.ts = Date.now(); save(); }
+      }
+      renderPinboard();
+    };
+    inp.addEventListener('input', () => pinAutoGrow(inp));
+    inp.addEventListener('keydown', (ev2) => {
+      if (ev2.key === 'Enter' && !ev2.shiftKey && !ev2.isComposing) { ev2.preventDefault(); done(true); }
+      else if (ev2.key === 'Escape') { ev2.preventDefault(); done(false); }
+    });
+    inp.addEventListener('blur', () => done(true));
+  });
+
   wrap.addEventListener('focusout', (e) => {
     // 输入框空着且焦点离开置顶区时自动收起；有草稿则保持展开，避免误触丢上下文。
     // 延迟到下一拍：点了区内的圆点/按钮时焦点仍在 wrap 内，不收起，也避免重渲染吞掉那次点击
