@@ -127,6 +127,18 @@ app.whenReady().then(() => {
   ipcMain.handle('file:deleteAttachment', (_e, storedName) => {
     try { fs.unlinkSync(path.join(ATTACH_DIR(), path.basename(String(storedName)))); return true; } catch (e) { return false; }
   });
+  // 孤儿附件清扫：删除目录中未被 keep 名单引用的文件（历史删除未连带的残留）
+  ipcMain.handle('file:sweepAttachments', (_e, keep) => {
+    const keepSet = new Set((keep || []).map(String));
+    let removed = 0;
+    try {
+      for (const f of fs.readdirSync(ATTACH_DIR())) {
+        if (keepSet.has(f)) continue;
+        try { fs.unlinkSync(path.join(ATTACH_DIR(), f)); removed++; } catch (e) { /* 占用等，跳过 */ }
+      }
+    } catch (e) { /* 目录不存在 */ }
+    return removed;
+  });
   ipcMain.handle('win:titleBar', (e, { color, symbolColor }) => {
     try {
       const win = BrowserWindow.fromWebContents(e.sender);

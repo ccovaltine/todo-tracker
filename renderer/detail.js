@@ -219,7 +219,7 @@ Detail.bind = function (taskId) {
   document.getElementById('d-del').onclick = async () => {
     const t = get(); if (!t) return;
     const n = countDesc(t);
-    const ok = await uiConfirm(`确定删除「${t.title}」吗？\n${n ? `其 ${n} 个分项将一并删除。\n` : ''}时间轴与附件记录会一并删除。`, { okText: '删除', danger: true });
+    const ok = await uiConfirm(`确定删除「${t.title}」吗？\n${n ? `其 ${n} 个分项将一并删除。\n` : ''}时间轴与附件（含附件文件）会一并删除。`, { okText: '删除', danger: true });
     if (ok) deleteNode(taskId);
   };
 

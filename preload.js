@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('api', {
   openAttachment: (storedName) => ipcRenderer.invoke('file:openAttachment', storedName),
   revealAttachment: (storedName) => ipcRenderer.invoke('file:revealAttachment', storedName),
   deleteAttachment: (storedName) => ipcRenderer.invoke('file:deleteAttachment', storedName),
+  sweepAttachments: (keep) => ipcRenderer.invoke('file:sweepAttachments', keep),
   attachURL: (storedName) => 'attach://' + encodeURIComponent(storedName),
   // LLM 当日总结：配置优先级为手动 settings.json > CC-Switch 自动检测；调用 Anthropic 兼容接口
   llmDetect: () => ipcRenderer.invoke('llm:detect'),

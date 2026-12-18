@@ -233,9 +233,16 @@ function setArchive(id, arch) {
 
 function deleteNode(id) {
   const e = App.index.get(id); if (!e) return;
+  // 整棵子树时间轴里引用的附件文件一并清理（storedName 全局唯一，无他处引用）
+  const files = [];
+  (function collect(n) {
+    (n.events || []).forEach((ev) => { if (ev.file && ev.file.storedName) files.push(ev.file.storedName); });
+    (n.children || []).forEach(collect);
+  })(e.node);
   const arr = siblingArr(e.parent);
   const i = arr.findIndex((x) => x.id === id);
   if (i >= 0) arr.splice(i, 1);
+  files.forEach((f) => window.api.deleteAttachment(f));
   if (App.selectedId === id) { App.selectedId = null; Detail.close(); renderList(); }
   buildIndex(); save(); refresh(); toast('已删除');
 }
@@ -606,6 +613,8 @@ function bindPinboard() {
   wrap.addEventListener('click', async (e) => {
     const del = e.target.closest('[data-del]');
     if (del) {
+      const pin = App.state.pinboard.find((x) => x.id === del.dataset.del);
+      if (pin && pin.file) window.api.deleteAttachment(pin.file.storedName); // 附件文件一并删除（storedName 唯一，无他处引用）
       App.state.pinboard = App.state.pinboard.filter((p) => p.id !== del.dataset.del);
       save(); renderPinboard();
       return;
@@ -1336,6 +1345,18 @@ window.addEventListener('load', async () => {
   buildIndex();
   Theme.applyById(App.state.settings.theme); Theme.init();
   bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); bindPaste(); refresh();
+  // 启动清扫孤儿附件：删除不再被任何便签 / 时间轴（含归档）引用的残留文件
+  (() => {
+    const keep = new Set();
+    for (const p of App.state.pinboard) if (p.file && p.file.storedName) keep.add(p.file.storedName);
+    (function walk(list) {
+      for (const n of list) {
+        (n.events || []).forEach((ev) => { if (ev.file && ev.file.storedName) keep.add(ev.file.storedName); });
+        walk(n.children || []);
+      }
+    })(App.state.roots);
+    window.api.sweepAttachments([...keep]).then((n) => { if (n > 0) toast(`已清理 ${n} 个失效附件文件`); }).catch(() => {});
+  })();
 
   // 自动检测 CC-Switch / Claude Code 的模型配置（用户未手动配置时使用）
   window.api.llmDetect().then((d) => {
