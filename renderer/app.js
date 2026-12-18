@@ -87,8 +87,12 @@ function uiConfirm(msg, opts = {}) {
 /* ---------- 持久化 ---------- */
 function save() {
   clearTimeout(App._saveTimer);
-  App._saveTimer = setTimeout(() => window.api.saveData(App.state), 250);
+  App._saveTimer = setTimeout(() => { App._saveTimer = null; window.api.saveData(App.state); }, 250);
 }
+// 卸载/刷新前把还挂在防抖上的改动立刻落盘（尽力而为的兜底）
+window.addEventListener('beforeunload', () => {
+  if (App._saveTimer) { clearTimeout(App._saveTimer); App._saveTimer = null; window.api.saveData(App.state); }
+});
 
 /* ---------- 事件日志 ---------- */
 function addEvent(node, type, text, file) {
@@ -524,27 +528,30 @@ function pinHtml(p) {
   const hm = (ts) => { const d = new Date(ts); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); };
   if (p.type === 'image' && p.file) {
     const sz = ['l', 'm', 's'].includes(p.size) ? p.size : 'l'; // 默认大＝满列宽（与文字便签等宽）
-    return `<div class="pin img${sz === 'l' ? '' : ' ' + sz}">
-      <img src="${window.api.attachURL(p.file.storedName)}" data-stored="${esc(p.file.storedName)}"
+    return `<div class="pin img${sz === 'l' ? '' : ' ' + sz}" data-pid="${p.id}">
+      <img src="${window.api.attachURL(p.file.storedName)}" data-stored="${esc(p.file.storedName)}" draggable="false"
         title="${esc(p.file.name)} · 点击打开 · 悬停可选尺寸">
       <span class="pin-isz" title="图片尺寸">${['l', 'm', 's'].map((k) =>
         `<button type="button" class="isz${k === sz ? ' on' : ''}" data-isz="${k}" data-pid="${p.id}">${{ l: '大', m: '中', s: '小' }[k]}</button>`).join('')}</span>
+      <button type="button" class="pin-drag" data-pid="${p.id}" title="拖动调整位置">⠿</button>
       <button class="pin-del" data-del="${p.id}" title="删除">✕</button>
     </div>`;
   }
   if (p.type === 'file' && p.file) {
-    return `<div class="pin file" data-stored="${esc(p.file.storedName)}" title="点击打开：${esc(p.file.name)}">📄 ${esc(p.file.name)}
+    return `<div class="pin file" data-pid="${p.id}" data-stored="${esc(p.file.storedName)}" title="点击打开：${esc(p.file.name)}">📄 ${esc(p.file.name)}
+      <button type="button" class="pin-drag" data-pid="${p.id}" title="拖动调整位置">⠿</button>
       <button class="pin-del" data-del="${p.id}" title="删除">✕</button>
     </div>`;
   }
   const c = Math.max(0, Math.min(5, p.color | 0)); // 便签纸色（5=默认灰）
-  return `<div class="pin text c${c}">
+  return `<div class="pin text c${c}" data-pid="${p.id}">
     <div class="pin-text">${esc(p.text)}</div>
     <div class="pin-foot">
       <span class="pin-pal" title="换个颜色">${[5, 0, 1, 2, 3, 4].map((i) =>
         `<button type="button" class="pdot p${i}${i === c ? ' on' : ''}" data-pcolor="${i}" data-pid="${p.id}" title="换这个颜色"></button>`).join('')}</span>
       <span class="pin-meta">${hm(p.ts)}</span>
     </div>
+    <button type="button" class="pin-drag" data-pid="${p.id}" title="拖动调整位置">⠿</button>
     <button class="pin-del" data-del="${p.id}" title="删除">✕</button>
   </div>`;
 }
@@ -565,7 +572,7 @@ function renderPinboard() {
         title="记一条文字便签（新便签沿用上次使用的颜色）">${draft ? '✎ 继续写草稿' : '＋ 备忘'}</button>
       <button class="pin-add" id="pin-img-btn" title="选择图片（也可直接 Ctrl+V 粘贴或拖拽到此处）">＋ 图片</button>
     </div>
-    ${pins.length ? `<div class="pin-list">${pins.slice().reverse().map(pinHtml).join('')}</div>` : ''}
+    ${pins.length ? `<div class="pin-list">${pins.map(pinHtml).join('')}</div>` : ''}
     ${App._pinOpen ? `
     <div class="pin-input-wrap">
       <span class="pin-input-ico">✎</span>
@@ -582,7 +589,7 @@ async function addPinFiles(files) {
     try {
       const buf = await f.arrayBuffer();
       const meta = await window.api.saveAttachment(f.name || '剪贴板图片.png', f.type || 'application/octet-stream', buf);
-      App.state.pinboard.push({
+      App.state.pinboard.unshift({ // 新便签排最前（左上角）
         id: uid(), ts: Date.now(),
         type: (meta.mime || '').startsWith('image/') ? 'image' : 'file',
         file: { storedName: meta.storedName, name: meta.name, mime: meta.mime, size: meta.size },
@@ -632,7 +639,7 @@ function bindPinboard() {
       e.preventDefault();
       const v = e.target.value.trim();
       if (v) {
-        App.state.pinboard.push({ id: uid(), ts: Date.now(), type: 'text', text: v, color: App._pinColor == null ? 5 : App._pinColor }); // 默认灰
+        App.state.pinboard.unshift({ id: uid(), ts: Date.now(), type: 'text', text: v, color: App._pinColor == null ? 5 : App._pinColor }); // 新便签排最前（左上角），默认灰
         App._pinDraft = '';
         App._pinOpen = false; // 提交后收起，保持置顶区 footprint 最小
         e.target.value = '';
@@ -658,6 +665,59 @@ function bindPinboard() {
       renderPinboard();
     });
   });
+  // 拖拽调整便签位置：按住 ⠿ 手柄拖动，悬停到其他卡片上实时换位（ghost 跟随，Esc 取消）
+  let drag = null; // {id, ghost, offX, offY, from}
+  wrap.addEventListener('mousedown', (e) => {
+    const h = e.target.closest('.pin-drag');
+    if (!h || e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const card = h.closest('.pin');
+    const r = card.getBoundingClientRect();
+    const ghost = card.cloneNode(true);
+    ghost.classList.add('pin-ghost');
+    ghost.style.width = r.width + 'px';
+    document.body.appendChild(ghost);
+    drag = { id: h.dataset.pid, ghost, offX: e.clientX - r.left, offY: e.clientY - r.top, from: App.state.pinboard.slice() };
+    ghost.style.left = (e.clientX - drag.offX) + 'px';
+    ghost.style.top = (e.clientY - drag.offY) + 'px';
+    card.classList.add('dragging');
+    document.body.classList.add('pin-dragging');
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    drag.ghost.style.left = (e.clientX - drag.offX) + 'px';
+    drag.ghost.style.top = (e.clientY - drag.offY) + 'px';
+    // 拖到置顶区上下边缘时自动滚动（配合高度上限，够得着滚出视野的位置）
+    const pb = document.getElementById('pinboard');
+    if (pb) {
+      const pr = pb.getBoundingClientRect();
+      if (e.clientY < pr.top + 36 && pb.scrollTop > 0) pb.scrollTop -= 14;
+      else if (e.clientY > pr.bottom - 36) pb.scrollTop += 14;
+    }
+    const under = document.elementFromPoint(e.clientX, e.clientY);
+    const card = under && under.closest('.pin');
+    if (!card || !wrap.contains(card) || card.dataset.pid === drag.id) return;
+    const list = App.state.pinboard;
+    const from = list.findIndex((p) => p.id === drag.id);
+    const to = list.findIndex((p) => p.id === card.dataset.pid);
+    if (from < 0 || to < 0 || from === to) return;
+    list.splice(to, 0, list.splice(from, 1)[0]); // 挪到目标卡当前位置
+    renderPinboard(); // ghost 独立于列表，重渲染不受影响
+    const mine = wrap.querySelector(`.pin[data-pid="${drag.id}"]`);
+    if (mine) mine.classList.add('dragging');
+  });
+  const endDrag = (commit) => {
+    if (!drag) return;
+    drag.ghost.remove();
+    document.body.classList.remove('pin-dragging');
+    if (!commit) App.state.pinboard = drag.from; // Esc：还原拖动前顺序
+    drag = null;
+    if (commit) save();
+    renderPinboard();
+  };
+  document.addEventListener('mouseup', () => endDrag(true));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && drag) { e.preventDefault(); endDrag(false); } });
+
   // 拖拽文件到置顶区
   wrap.addEventListener('dragover', (e) => { if (!App.dragId) { e.preventDefault(); wrap.classList.add('dragover'); } });
   wrap.addEventListener('dragleave', () => wrap.classList.remove('dragover'));
@@ -1248,6 +1308,10 @@ window.addEventListener('load', async () => {
   if (!App.state.settings.pinGrayDef) { // 一次性：默认纸色由主题纸色改为灰，历史便签跟随
     for (const p of App.state.pinboard) if (!p.color) p.color = 5;
     App.state.settings.pinGrayDef = true; save();
+  }
+  if (!App.state.settings.pinOrderV2) { // 一次性：存储序改为显示序（新在前），配合拖拽自由排序
+    App.state.pinboard.reverse();
+    App.state.settings.pinOrderV2 = true; save();
   }
   // 当日总结改为按日期存独立本地文件（summaries\YYYY-MM-DD.md）；顺带迁移 data.json 里的旧缓存
   App.sums = (await window.api.summaryList().catch(() => null)) || {};

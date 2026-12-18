@@ -125,7 +125,7 @@ Detail.attachBodyHtml = function (ev) {
   const s = esc(ev.file.storedName);
   const links = `<span class="ev-link" data-stored="${s}">打开</span><span class="ev-link" data-stored="${s}" data-reveal="1" title="打开文件所在文件夹，可复制/另存">所在文件夹</span>`;
   if ((ev.file.mime || '').startsWith('image/')) {
-    return `<div class="ev-imgs"><img src="${url}" data-stored="${s}" title="点击打开原图"></div>
+    return `<div class="ev-imgs"><img src="${url}" data-stored="${s}" draggable="false" title="点击打开原图"></div>
       <div class="ev-meta">${esc(ev.file.name)} · ${fmtSize(ev.file.size || 0)}</div>
       <div class="ev-acts">${links}</div>`;
   }

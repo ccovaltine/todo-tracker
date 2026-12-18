@@ -71,7 +71,8 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false // 后台/最小化时定时器不节流：save() 防抖必须准时落盘，否则退出丢数据
     }
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
