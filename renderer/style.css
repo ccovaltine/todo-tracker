@@ -485,7 +485,7 @@ body { display: flex; flex-direction: column; }
 .pin-add + .pin-add { margin-left: 0; } /* 备忘/图片两个按钮并排 */
 
 /* 瀑布流排布（Google Keep 式）：所有卡片等宽成列、高度随内容、紧密打包 */
-.pin-list { columns: 240px; column-gap: 12px; margin-bottom: 2px; }
+.pin-list { columns: 240px; column-gap: 12px; margin: 0 0 2px; } /* 宽度由 layoutPinCols 钉在列宽整数倍上；左对齐（Pinterest 式）：左缘恒定，新列从右侧生长 */
 .pin {
   position: relative; border-radius: 10px; width: 100%;
   break-inside: avoid; margin-bottom: 12px;

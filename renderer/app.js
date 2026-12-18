@@ -609,6 +609,23 @@ function renderPinboard() {
     pinAutoGrow(inp); // 回填草稿时也按内容撑高
     if (hadFocus) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
   }
+  layoutPinCols();
+}
+
+// Keep/Pinterest 式定宽列：列宽恒为 240px，列数按容器宽度离散取整，左对齐。
+// 多列布局默认会把剩余宽度平摊到各列（拉伸窗口时卡片忽宽忽窄），这里把列表宽度
+// 钉在列数的整数倍上，使卡片宽度与窗口宽度无关；左对齐让左缘恒定，
+// 拉伸时新列只从右侧生长，不发生整墙平移（居中则每次变列都平移约半列宽）。
+const PIN_COL_W = 240, PIN_COL_GAP = 12;
+function layoutPinCols() {
+  const wrap = document.getElementById('pinboard');
+  const list = wrap && wrap.querySelector('.pin-list');
+  if (!list) return;
+  const avail = wrap.clientWidth - 28; // 左右 padding 各 14
+  const n = Math.max(1, Math.floor((avail + PIN_COL_GAP) / (PIN_COL_W + PIN_COL_GAP)));
+  let w = n * PIN_COL_W + (n - 1) * PIN_COL_GAP;
+  if (w > avail) w = avail; // 极窄兜底：单列拉伸填满（minWidth 980 下通常不触发）
+  list.style.width = w + 'px';
 }
 
 async function addPinFiles(files) {
@@ -629,6 +646,8 @@ async function addPinFiles(files) {
 
 function bindPinboard() {
   const wrap = document.getElementById('pinboard');
+  // 窗口/侧栏宽度变化 → 重新计算列数（定宽列 + 居中）。wrap 本身不重建，观察者长期有效
+  new ResizeObserver(layoutPinCols).observe(wrap);
 
   wrap.addEventListener('click', async (e) => {
     const del = e.target.closest('[data-del]');
