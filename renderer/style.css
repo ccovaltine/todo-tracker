@@ -454,59 +454,137 @@ body { display: flex; flex-direction: column; }
 #detail.dragover #detail-body { outline: 2px dashed var(--accent); outline-offset: -4px; }
 
 /* 置顶区（今日视图） */
+/* ---------- 置顶备忘：便签卡片风（参考 Sticky Notes / Apple Notes 置顶卡） ---------- */
 #pinboard {
   background: var(--panel); border: 1px solid var(--border);
   border-radius: var(--radius); box-shadow: var(--shadow);
-  padding: 10px 12px; margin-bottom: 14px;
+  padding: 12px 14px; margin-bottom: 14px;
 }
 #pinboard.dragover { outline: 2px dashed var(--accent); outline-offset: -3px; }
-.pin-head { display: flex; align-items: center; margin-bottom: 8px; }
-.pin-title { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.pin-head { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+#pinboard:not(:has(.pin-list, .pin-input-wrap)) .pin-head { margin-bottom: 0; } /* 收起且无便签时只留一行 */
+.pin-title { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.pin-count {
+  font-size: 10.5px; color: var(--text-3); background: var(--bg);
+  border-radius: 8px; padding: 1px 7px; line-height: 1.5;
+}
 .pin-add {
   margin-left: auto; font-size: 11.5px; color: var(--text-3);
-  border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 3px 10px;
+  background: transparent; cursor: pointer;
 }
 .pin-add:hover { color: var(--accent); border-color: var(--accent); }
-.pin-list { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; align-items: flex-start; }
-.pin { position: relative; border-radius: 8px; }
+.pin-add.draft { color: var(--accent); border-color: var(--accent); background: var(--accent-weak); }
+.pin-add + .pin-add { margin-left: 0; } /* 备忘/图片两个按钮并排 */
+
+/* 瀑布流排布（Google Keep 式）：所有卡片等宽成列、高度随内容、紧密打包 */
+.pin-list { columns: 240px; column-gap: 12px; margin-bottom: 2px; }
+.pin {
+  position: relative; border-radius: 10px; width: 100%;
+  break-inside: avoid; margin-bottom: 12px;
+}
+/* 文字便签 → 无边框色面卡片：颜色即卡片，仅靠投影分层（默认灰 c5） */
 .pin.text {
-  background: var(--pin-bg); border: 1px solid var(--pin-border);
-  padding: 6px 24px 6px 10px; max-width: 100%;
+  background: var(--pin-bg); border: none;
+  padding: 10px 12px 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .05), 0 2px 6px rgba(0, 0, 0, .06);
+  transition: box-shadow .15s ease, transform .15s ease;
 }
-.pin-text { font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; user-select: text; }
-.pin.img { max-width: 100%; min-width: 0; }
+.pin.text:hover { transform: translateY(-1px); box-shadow: 0 2px 4px rgba(0, 0, 0, .06), 0 6px 16px rgba(0, 0, 0, .10); }
+.pin.text.c1 { background: var(--pin1-bg); }
+.pin.text.c2 { background: var(--pin2-bg); }
+.pin.text.c3 { background: var(--pin3-bg); }
+.pin.text.c4 { background: var(--pin4-bg); }
+.pin.text.c5 { background: var(--pin5-bg); }
+.pin-text { font-size: 13px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; user-select: text; }
+/* 卡内底行：左换色圆点（悬停浮现）· 右时间戳 */
+.pin-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.pin-meta { font-size: 10.5px; color: var(--text-3); opacity: .75; white-space: nowrap; }
+.pin-pal { display: inline-flex; gap: 4px; opacity: 0; transition: opacity .15s ease; }
+.pin:hover .pin-pal, .pin-pal:focus-within { opacity: 1; }
+.pdot {
+  width: 12px; height: 12px; border-radius: 50%; padding: 0; line-height: 1;
+  border: 1px solid rgba(0, 0, 0, .15); cursor: pointer; -webkit-appearance: none;
+  transition: transform .12s ease;
+}
+.pdot:hover { transform: scale(1.2); }
+.pdot.p0 { background: var(--pin-bg); border-color: var(--pin-border); }
+.pdot.p1 { background: var(--pin1-bg); border-color: var(--pin1-bd); }
+.pdot.p2 { background: var(--pin2-bg); border-color: var(--pin2-bd); }
+.pdot.p3 { background: var(--pin3-bg); border-color: var(--pin3-bd); }
+.pdot.p4 { background: var(--pin4-bg); border-color: var(--pin4-bd); }
+.pdot.p5 { background: var(--pin5-bg); border-color: var(--pin5-bd); }
+.pdot.on { box-shadow: 0 0 0 1.5px var(--text-3); } /* 当前颜色：外圈指示环 */
+/* 图片 → 满列宽出血式卡片（Keep 式）：图占满列宽、原比例，超高裁剪 */
+/* 图片 → 满列宽磨砂玻璃卡（中性无彩色），图片居中，三档控宽 */
+.pin.img {
+  max-width: 100%; min-width: 0; width: 100%; padding: 7px; border: none;
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .05), 0 2px 6px rgba(0, 0, 0, .06),
+    inset 0 1px 0 var(--glass-rim),                                  /* 玻璃上沿高光 */
+    inset 0 0 0 1px color-mix(in srgb, var(--glass-rim) 45%, transparent); /* 细发丝边 */
+}
+.pin.img::before { /* 磨砂颗粒：灰度噪点铺满卡面（玻璃质感的关键） */
+  content: ''; position: absolute; inset: 0; border-radius: 10px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 140px; opacity: var(--glass-noise, .05); pointer-events: none;
+}
 .pin.img img {
-  width: auto; height: auto;                 /* 等比缩放 */
-  max-height: 110px; max-width: 100%;        /* 高度上限 / 永不超出容器宽度 */
-  border-radius: 6px; border: 1px solid var(--border);
-  display: block; cursor: pointer; object-fit: contain;
+  position: relative;                         /* 盖在噪点之上 */
+  width: 100%; height: auto;                 /* 大＝约满卡宽（默认） */
+  max-height: 360px; max-width: 100%;        /* 超高图居中裁剪 */
+  margin: 0 auto;                            /* 中/小：在玻璃卡内居中 */
+  border-radius: 6px; border: none;
+  display: block; cursor: pointer; object-fit: cover;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .18), inset 0 0 0 1px rgba(0, 0, 0, .08); /* 落在玻璃上的投影 + 发丝描边 */
 }
-.pin.img img.sized { max-height: 420px; }    /* 手动设定过宽度的图片允许更大显示 */
-.pin-rs {
-  position: absolute; right: 0; bottom: 0; width: 14px; height: 14px;
-  cursor: nwse-resize; display: none;
-  background: linear-gradient(135deg, transparent 50%, rgba(31,35,41,.5) 50%);
-  border-radius: 0 0 6px 0;
+.pin.img.m img { width: 70%; }
+.pin.img.s img { width: 45%; }
+/* 深色基底主题：图片原样全亮显示（试过压暗 60%–85%，用户偏好不压暗） */
+/* 图片三档尺寸：悬停浮出深色半透明胶囊（视频控制条式，任何底图上都可读） */
+.pin-isz {
+  position: absolute; left: 7px; bottom: 7px;
+  display: none; gap: 1px; padding: 2px;
+  background: rgba(17, 20, 24, .7); border-radius: 7px;
 }
-.pin.img:hover .pin-rs { display: block; }
+.pin.img:hover .pin-isz, .pin-isz:focus-within { display: inline-flex; }
+.isz {
+  border: none; background: transparent; color: rgba(255, 255, 255, .92);
+  font-size: 11px; line-height: 1; padding: 3px 6px; border-radius: 5px; cursor: pointer;
+}
+.isz:hover { background: rgba(255, 255, 255, .2); }
+.isz.on { background: #fff; color: #1f2329; font-weight: 600; }
+/* 文件 → 通栏芯片，悬停描边 */
 .pin.file {
-  font-size: 12px; color: var(--accent); background: var(--accent-weak);
-  border: 1px solid var(--accent-weak); padding: 6px 24px 6px 10px; cursor: pointer;
-  word-break: break-all;
+  font-size: 12.5px; color: var(--accent); background: var(--accent-weak);
+  border: 1px solid transparent; padding: 8px 26px 8px 11px; cursor: pointer;
+  word-break: break-all; box-shadow: 0 1px 2px rgba(0, 0, 0, .05);
 }
+.pin.file:hover { border-color: var(--accent); }
+/* 删除钮：卡内右上角，悬停浮现（替代原先悬浮在卡外的圆钮） */
 .pin-del {
-  position: absolute; top: -7px; right: -7px; width: 16px; height: 16px;
-  border-radius: 50%; background: var(--overlay-bg); color: #fff; font-size: 9px;
-  display: none; align-items: center; justify-content: center; line-height: 1;
+  position: absolute; top: 5px; right: 5px; width: 17px; height: 17px;
+  border-radius: 50%; border: none; background: rgba(0, 0, 0, .07); color: var(--text-3);
+  font-size: 9px; display: none; align-items: center; justify-content: center;
+  line-height: 1; cursor: pointer;
 }
 .pin:hover .pin-del { display: inline-flex; }
-.pin-del:hover { background: var(--danger); }
-.pin-empty { font-size: 11.5px; color: var(--text-3); margin-bottom: 8px; }
-#pin-input {
-  width: 100%; border: 1px dashed var(--border); border-radius: 7px;
-  padding: 6px 9px; outline: none; background: transparent; font-size: 12.5px;
+.pin-del:hover { background: var(--danger); color: #fff; }
+/* 快速记录：前置图标 + 聚焦光环（Things / Notion 式 quick capture） */
+.pin-input-wrap { position: relative; }
+.pin-input-ico {
+  position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+  font-size: 12px; color: var(--text-3); pointer-events: none;
 }
-#pin-input:focus { border-color: var(--accent); border-style: solid; background: var(--panel); }
+#pin-input {
+  width: 100%; box-sizing: border-box; border: 1px solid var(--border); border-radius: 9px;
+  padding: 8px 12px 8px 30px; outline: none; background: var(--bg);
+  font-size: 13px; color: var(--text);
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+#pin-input:focus { border-color: var(--accent); background: var(--panel); box-shadow: 0 0 0 3px var(--accent-weak); }
+#pin-input::placeholder { color: var(--text-3); }
 
 /* 动态（按日回顾）视图 */
 .dg-bar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }

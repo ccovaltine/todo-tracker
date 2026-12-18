@@ -521,12 +521,14 @@ async function syncSums() {
 
 /* ---------- 置顶区（仅今日视图）：文字便签 / 粘贴图片 ---------- */
 function pinHtml(p) {
+  const hm = (ts) => { const d = new Date(ts); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); };
   if (p.type === 'image' && p.file) {
-    const sized = p.w ? ` class="sized" style="width:${p.w}px"` : '';
-    return `<div class="pin img">
-      <img src="${window.api.attachURL(p.file.storedName)}" data-stored="${esc(p.file.storedName)}"${sized}
-        title="${esc(p.file.name)} · 点击打开；拖右下角手柄调整大小">
-      <span class="pin-rs" data-rs="${p.id}" title="拖动调整大小"></span>
+    const sz = ['l', 'm', 's'].includes(p.size) ? p.size : 'l'; // 默认大＝满列宽（与文字便签等宽）
+    return `<div class="pin img${sz === 'l' ? '' : ' ' + sz}">
+      <img src="${window.api.attachURL(p.file.storedName)}" data-stored="${esc(p.file.storedName)}"
+        title="${esc(p.file.name)} · 点击打开 · 悬停可选尺寸">
+      <span class="pin-isz" title="图片尺寸">${['l', 'm', 's'].map((k) =>
+        `<button type="button" class="isz${k === sz ? ' on' : ''}" data-isz="${k}" data-pid="${p.id}">${{ l: '大', m: '中', s: '小' }[k]}</button>`).join('')}</span>
       <button class="pin-del" data-del="${p.id}" title="删除">✕</button>
     </div>`;
   }
@@ -535,7 +537,14 @@ function pinHtml(p) {
       <button class="pin-del" data-del="${p.id}" title="删除">✕</button>
     </div>`;
   }
-  return `<div class="pin text"><span class="pin-text">${esc(p.text)}</span>
+  const c = Math.max(0, Math.min(5, p.color | 0)); // 便签纸色（5=默认灰）
+  return `<div class="pin text c${c}">
+    <div class="pin-text">${esc(p.text)}</div>
+    <div class="pin-foot">
+      <span class="pin-pal" title="换个颜色">${[5, 0, 1, 2, 3, 4].map((i) =>
+        `<button type="button" class="pdot p${i}${i === c ? ' on' : ''}" data-pcolor="${i}" data-pid="${p.id}" title="换这个颜色"></button>`).join('')}</span>
+      <span class="pin-meta">${hm(p.ts)}</span>
+    </div>
     <button class="pin-del" data-del="${p.id}" title="删除">✕</button>
   </div>`;
 }
@@ -545,17 +554,24 @@ function renderPinboard() {
   wrap.classList.toggle('hidden', App.view !== 'today');
   if (App.view !== 'today') return;
   const prev = document.getElementById('pin-input');
-  const draft = prev ? prev.value : (App._pinDraft || '');
+  const draft = App._pinDraft || '';
   const hadFocus = prev && document.activeElement === prev;
   const pins = App.state.pinboard || [];
   wrap.innerHTML = `
     <div class="pin-head">
-      <span class="pin-title">📌 置顶</span>
+      <span class="pin-title">📌 置顶备忘</span>
+      ${pins.length ? `<span class="pin-count">${pins.length}</span>` : ''}
+      <button class="pin-add${draft ? ' draft' : ''}" id="pin-add-btn"
+        title="记一条文字便签（新便签沿用上次使用的颜色）">${draft ? '✎ 继续写草稿' : '＋ 备忘'}</button>
       <button class="pin-add" id="pin-img-btn" title="选择图片（也可直接 Ctrl+V 粘贴或拖拽到此处）">＋ 图片</button>
     </div>
-    ${pins.length ? `<div class="pin-list">${pins.map(pinHtml).join('')}</div>` : ''}
-    <input id="pin-input" type="text" value="${esc(draft)}"
-      placeholder="写点备忘，回车保存；Ctrl+V 粘贴截图 / 拖入图片">
+    ${pins.length ? `<div class="pin-list">${pins.slice().reverse().map(pinHtml).join('')}</div>` : ''}
+    ${App._pinOpen ? `
+    <div class="pin-input-wrap">
+      <span class="pin-input-ico">✎</span>
+      <input id="pin-input" type="text" value="${esc(draft)}"
+        placeholder="回车保存 · Esc 收起">
+    </div>` : ''}
     <input type="file" id="pin-file" multiple class="hidden">`;
   const inp = document.getElementById('pin-input');
   if (inp && hadFocus) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
@@ -579,41 +595,28 @@ async function addPinFiles(files) {
 
 function bindPinboard() {
   const wrap = document.getElementById('pinboard');
-  // 手动调整图片大小：拖动右下角手柄
-  let rs = null; // {id, img, startX, startW, moved}
-  wrap.addEventListener('mousedown', (e) => {
-    const h = e.target.closest('.pin-rs');
-    if (!h) return;
-    e.preventDefault(); e.stopPropagation();
-    const img = h.closest('.pin.img').querySelector('img');
-    rs = { id: h.dataset.rs, img, startX: e.clientX, startW: img.getBoundingClientRect().width, moved: false };
-  });
-  document.addEventListener('mousemove', (e) => {
-    if (!rs) return;
-    const dx = e.clientX - rs.startX;
-    if (Math.abs(dx) > 2) rs.moved = true;
-    const max = (wrap.querySelector('.pin-list') || wrap).clientWidth;
-    rs.img.style.width = Math.max(48, Math.min(rs.startW + dx, max)) + 'px';
-  });
-  document.addEventListener('mouseup', () => {
-    if (!rs) return;
-    if (rs.moved) {
-      const p = App.state.pinboard.find((x) => x.id === rs.id);
-      if (p) { p.w = Math.round(rs.img.getBoundingClientRect().width); save(); }
-      App._pinDragged = true; // 拖完的 click 不再触发“打开图片”
-    }
-    rs = null;
-  });
 
   wrap.addEventListener('click', async (e) => {
-    if (App._pinDragged) { App._pinDragged = false; return; }
     const del = e.target.closest('[data-del]');
     if (del) {
       App.state.pinboard = App.state.pinboard.filter((p) => p.id !== del.dataset.del);
       save(); renderPinboard();
       return;
     }
+    const dot = e.target.closest('[data-pcolor]');
+    if (dot) { // 换便签纸色（并记住，供新便签沿用）
+      const p = App.state.pinboard.find((x) => x.id === dot.dataset.pid);
+      if (p) { p.color = Number(dot.dataset.pcolor); App._pinColor = p.color; save(); renderPinboard(); }
+      return;
+    }
+    if (e.target.closest('#pin-add-btn')) { App._pinOpen = true; renderPinboard(); const i = document.getElementById('pin-input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } return; }
     if (e.target.closest('#pin-img-btn')) { document.getElementById('pin-file').click(); return; }
+    const isz = e.target.closest('[data-isz]');
+    if (isz) { // 图片三档尺寸（大＝满列宽）
+      const p = App.state.pinboard.find((x) => x.id === isz.dataset.pid);
+      if (p) { p.size = isz.dataset.isz; save(); renderPinboard(); }
+      return;
+    }
     const open = e.target.closest('[data-stored]');
     if (open) { window.api.openAttachment(open.dataset.stored); }
   });
@@ -624,17 +627,36 @@ function bindPinboard() {
     if (e.target.id === 'pin-input') App._pinDraft = e.target.value;
   });
   wrap.addEventListener('keydown', (e) => {
-    if (e.target.id === 'pin-input' && e.key === 'Enter') {
+    if (e.target.id !== 'pin-input') return;
+    if (e.key === 'Enter') {
       e.preventDefault();
       const v = e.target.value.trim();
       if (v) {
-        App.state.pinboard.push({ id: uid(), ts: Date.now(), type: 'text', text: v });
+        App.state.pinboard.push({ id: uid(), ts: Date.now(), type: 'text', text: v, color: App._pinColor == null ? 5 : App._pinColor }); // 默认灰
         App._pinDraft = '';
-        e.target.value = ''; // 先清旧输入框，避免 renderPinboard 按 prev.value 把刚提交的文本带回
+        App._pinOpen = false; // 提交后收起，保持置顶区 footprint 最小
+        e.target.value = '';
         save(); renderPinboard();
-        document.getElementById('pin-input').focus();
       }
+    } else if (e.key === 'Escape') { // 收起但保留草稿，标题行显示「继续写草稿」
+      e.preventDefault();
+      App._pinDraft = e.target.value;
+      App._pinOpen = false;
+      renderPinboard();
     }
+  });
+  wrap.addEventListener('focusout', (e) => {
+    // 输入框空着且焦点离开置顶区时自动收起；有草稿则保持展开，避免误触丢上下文。
+    // 延迟到下一拍：点了区内的圆点/按钮时焦点仍在 wrap 内，不收起，也避免重渲染吞掉那次点击
+    if (e.target.id !== 'pin-input' || e.target.value.trim()) return;
+    setTimeout(() => {
+      const ae = document.activeElement;
+      if (ae && wrap.contains(ae)) return;
+      if (document.getElementById('pin-input') !== e.target) return; // 已被 Enter/Esc 重渲染
+      App._pinDraft = '';
+      App._pinOpen = false;
+      renderPinboard();
+    });
   });
   // 拖拽文件到置顶区
   wrap.addEventListener('dragover', (e) => { if (!App.dragId) { e.preventDefault(); wrap.classList.add('dragover'); } });
@@ -1213,9 +1235,20 @@ window.addEventListener('load', async () => {
   const data = await window.api.loadData();
   App.state = (data && Array.isArray(data.roots)) ? data : migrateV1(data || {});
   if (!Array.isArray(App.state.pinboard)) App.state.pinboard = [];
+  for (const p of App.state.pinboard) {
+  p.color = Math.max(0, Math.min(5, p.color | 0)); // 便签纸色（5=默认灰）
+  if (p.type === 'image') { // 图片三档尺寸；旧版手动拖宽（p.w 像素）就近换算
+    if (p.w) { p.size = p.w < 100 ? 's' : p.w < 190 ? 'm' : 'l'; delete p.w; }
+    if (!p.size) p.size = 'l';
+  }
+}
   (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; n.aborted = !!n.aborted; n.abortedAt = n.abortedAt || null; normTags(n.children); } })(App.state.roots);
   if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
+  if (!App.state.settings.pinGrayDef) { // 一次性：默认纸色由主题纸色改为灰，历史便签跟随
+    for (const p of App.state.pinboard) if (!p.color) p.color = 5;
+    App.state.settings.pinGrayDef = true; save();
+  }
   // 当日总结改为按日期存独立本地文件（summaries\YYYY-MM-DD.md）；顺带迁移 data.json 里的旧缓存
   App.sums = (await window.api.summaryList().catch(() => null)) || {};
   const oldSums = App.state.digestSums;

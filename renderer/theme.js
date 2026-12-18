@@ -15,6 +15,13 @@ const LIGHT_VARS = {
   '--guide': '#dfe3e8', '--guide-hover': '#c4cad3', '--prog-bg': '#ecedf1',
   '--note-bg': '#f7fafa', '--note-border': '#dceef0',
   '--pin-bg': '#fff8dc', '--pin-border': '#f0e2ac',
+  /* 便签扩展色板（c0 = 主题默认纸色 --pin-bg，c1-c5 供换色） */
+  '--pin1-bg': '#dcedc1', '--pin1-bd': '#b5d693',
+  '--pin2-bg': '#ffdbe3', '--pin2-bd': '#f0b4c3',
+  '--pin3-bg': '#d6e6fd', '--pin3-bd': '#a9c6ef',
+  '--pin4-bg': '#e9ddf7', '--pin4-bd': '#c8aee2',
+  '--pin5-bg': '#eff0f3', '--pin5-bd': '#d5d7de',
+  '--glass-rim': 'rgba(255,255,255,.5)', '--glass-noise': '0.055', /* 磨砂玻璃：边缘高光 + 噪点强度 */
   '--scrollbar': '#d3d6dc', '--scrollbar-hover': '#b8bdc6',
 };
 
@@ -31,6 +38,13 @@ const DARK_VARS = {
   '--guide': '#3a3f49', '--guide-hover': '#565d69', '--prog-bg': '#33363e',
   '--note-bg': '#24312f', '--note-border': '#37514c',
   '--pin-bg': '#3d3722', '--pin-border': '#6b5d24',
+  /* 深色基底便签色板：低饱和暗色纸，与深色面板协调 */
+  '--pin1-bg': '#33402f', '--pin1-bd': '#55694f',
+  '--pin2-bg': '#48333b', '--pin2-bd': '#6f4f59',
+  '--pin3-bg': '#303c52', '--pin3-bd': '#4d5f7d',
+  '--pin4-bg': '#3b3448', '--pin4-bd': '#5a4e6b',
+  '--pin5-bg': '#383a3f', '--pin5-bd': '#52555c',
+  '--glass-rim': 'rgba(255,255,255,.22)', '--glass-noise': '0.1',
   '--scrollbar': '#3c414b', '--scrollbar-hover': '#565d69',
 };
 
@@ -117,6 +131,7 @@ const Theme = {
     const base = this.baseVars(t.base);
     const root = document.documentElement;
     root.dataset.theme = t.id || 'light';
+    root.dataset.themeBase = t.base || 'light'; /* 深色基底标记：白底图压暗等 CSS 作用域用 */
     for (const k of VAR_KEYS) {
       root.style.setProperty(k, (t.vars && t.vars[k]) || base[k]);
     }
