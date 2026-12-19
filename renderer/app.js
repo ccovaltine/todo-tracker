@@ -376,6 +376,19 @@ function visibleRoots() {
 function dueBadge(n) {
   if (!n.dueDate) return '';
   const today = todayStr();
+  // 已完成：按完成日对照截止日，显示提前/按期/逾期完成（不再随时间增长"逾期 x 天"）
+  if (n.completed) {
+    let doneAt = n.completedAt;
+    if (!doneAt) { // 旧数据无 completedAt：退回时间轴里最后一次"标记完成"
+      for (let i = n.events.length - 1; i >= 0; i--) if (n.events[i].type === 'complete') { doneAt = n.events[i].ts; break; }
+    }
+    if (doneAt) {
+      const diff = Math.round((new Date(n.dueDate) - new Date(dstr(new Date(doneAt)))) / 864e5);
+      if (diff > 0) return `<span class="t-due future">已提前 ${diff} 天完成</span>`;
+      if (diff === 0) return `<span class="t-due future">已按期完成</span>`;
+      return `<span class="t-due over">逾期 ${-diff} 天完成</span>`;
+    }
+  }
   let cls = 'future', label = n.dueDate;
   if (n.dueDate < today) {
     cls = 'over';
