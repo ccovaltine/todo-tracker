@@ -590,9 +590,9 @@ function renderPinboard() {
   const pins = App.state.pinboard || [];
   // 输入框＝瀑布流第一张卡（Keep/Things 式“在哪输入就在哪落地”）：敲回车后新便签正好占住此位
   const inputCard = App._pinOpen ? `
-    <div class="pin-input-wrap">
+    <div class="pin-input-wrap" title="回车保存 · Shift+Enter 换行 · Esc 收起 · Ctrl+V 可粘贴截图">
       <span class="pin-input-ico">✎</span>
-      <textarea id="pin-input" rows="1" placeholder="记一条备忘 · 回车保存 · Shift+Enter 换行 · Esc 收起">${esc(draft)}</textarea>
+      <textarea id="pin-input" rows="1" placeholder="记一条备忘 · 回车保存">${esc(draft)}</textarea>
     </div>` : '';
   wrap.innerHTML = `
     <div class="pin-head">
@@ -846,16 +846,16 @@ function shiftDay(day, delta) {
 function digestItems(day = App.digestDate, raw = false) {
   const q = raw ? '' : App.search.toLowerCase();
   const items = [];
-  function walk(n, path) {
+  function walk(n, path, root) {
     const p = path.concat(n.title);
     for (const ev of n.events) {
       if (ev.type === 'today' || ev.type === 'move' || ev.hidden) continue;
       if (dstr(new Date(ev.ts)) !== day) continue;
-      items.push({ ev, node: n, path: p });
+      items.push({ ev, node: n, path: p, root }); // root＝顶层主任务（按主任务分列时的分组键）
     }
-    n.children.forEach((c) => walk(c, p));
+    n.children.forEach((c) => walk(c, p, root));
   }
-  App.state.roots.forEach((r) => walk(r, []));
+  App.state.roots.forEach((r) => walk(r, [], r));
   return items.filter((it) => {
     if (!raw && !App.tlFilter[evCat(it.ev.type)]) return false;
     if (q && !(it.node.title + ' ' + (it.ev.text || '')).toLowerCase().includes(q)) return false;
@@ -863,7 +863,8 @@ function digestItems(day = App.digestDate, raw = false) {
   }).sort((a, b) => a.ev.ts - b.ev.ts);
 }
 
-function digestRowHtml({ ev, node, path }) {
+function digestRowHtml(item, lane) { // lane＝落位到哪一列，其余列此行留空
+  const { ev, node, path } = item;
   let body;
   if (ev.type === 'note') {
     body = `<div class="ev-card"><div class="ev-note-text">${esc(ev.text)}</div></div>`;
@@ -874,7 +875,6 @@ function digestRowHtml({ ev, node, path }) {
   }
   const parentPath = path.slice(0, -1).map(esc).join(' <i>›</i> ');
   const hhmm = (ts) => { const d = new Date(ts); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
-  const lane = dgColOf(ev); // 落位到哪条泳道（0..2），其余泳道此行留空
   return `<div class="ev ${evCat(ev.type)}">
     <div class="dg-cell" style="grid-column:${lane + 1}">
       <span class="ev-dot"></span>
@@ -901,25 +901,51 @@ function renderDigest() {
   const cnt = (fn) => all.filter(fn).length;
   const stats = `共 ${all.length} 条 · 备注 ${cnt((i) => i.ev.type === 'note')} · 产物 ${cnt((i) => i.ev.type === 'attachment')} · 完成 ${cnt((i) => ['complete', 'subtask-done'].includes(i.ev.type))} · 新建 ${cnt((i) => i.ev.type === 'created')}`;
   const counts = DG_COLS.map((_, i) => all.filter((it) => dgColOf(it.ev) === i).length);
+  // 分组模式（按分类三泳道 / 按主任务分列）与列序，全局记忆；默认按主任务 + 最近活跃优先
+  const layout = App.state.settings.dgLayout === 'cat' ? 'cat' : 'task';
+  const order = App.state.settings.dgColOrder === 'list' ? 'list' : 'recent';
+  let cols = null, colIdx = null;
+  if (layout === 'task') {
+    const byRoot = new Map();
+    all.forEach((it) => {
+      let c = byRoot.get(it.root.id);
+      if (!c) { c = { root: it.root, items: [], last: 0 }; byRoot.set(it.root.id, c); }
+      c.items.push(it);
+      if (it.ev.ts > c.last) c.last = it.ev.ts;
+    });
+    cols = [...byRoot.values()];
+    if (order === 'recent') cols.sort((a, b) => b.last - a.last); // list 序＝事项树顺序（roots 首见序）
+    colIdx = new Map(cols.map((c, i) => [c.root.id, i]));
+  }
+  const N = Math.max(1, layout === 'task' ? cols.length : 3);
+  const laneOf = (it) => (layout === 'task' ? colIdx.get(it.root.id) : dgColOf(it.ev));
+  const heads = layout === 'task'
+    ? cols.map((c) => `<span data-act="open" data-id="${c.root.id}" title="${esc(c.root.title)} · ${c.items.length} 条动态，点击打开该主任务">${esc(c.root.title)}<i>${c.items.length}</i></span>`).join('')
+    : DG_COLS.map((label, i) => `<span>${label}<i>${counts[i]}</i></span>`).join('');
+  const rails = Array.from({ length: N }, (_, k) => `<i style="left: calc((100% - 10px) * ${k} / ${N} + 22.5px)"></i>`).join('');
+  const seg = (attr, opts, cur) => `<span class="dg-seg">${opts.map(([v, t]) =>
+    `<button data-${attr}="${v}" class="${cur === v ? 'on' : ''}">${t}</button>`).join('')}</span>`;
   box.innerHTML = `
     <div class="dg-bar">
       <button class="dg-nav" data-dg="prev" title="前一天">‹</button>
       <input type="date" id="dg-date" value="${App.digestDate}">
       <button class="dg-nav" data-dg="next" title="后一天" ${App.digestDate >= today ? 'disabled' : ''}>›</button>
-      <button class="chip ${App.digestDate === today ? 'on' : ''}" data-dg="today">今天</button>
       <button class="chip ${App.digestDate === yesterday ? 'on' : ''}" data-dg="yesterday">昨天</button>
+      <button class="chip ${App.digestDate === today ? 'on' : ''}" data-dg="today">今天</button>
+      ${seg('dgl', [['cat', '按分类'], ['task', '按主任务']], layout)}
+      ${layout === 'task' ? seg('dgo', [['recent', '最近活跃'], ['list', '列表顺序']], order) : ''}
       <span class="dg-stats">${stats}</span>
     </div>
     <div class="tl-chips dg-chips">
       ${TL_CATS.map((c) => `<button class="tl-chip ${App.tlFilter[c.key] ? 'on' : ''}" data-cat="${c.key}">${c.label}</button>`).join('')}
     </div>
-    <div class="dg-heads">
-      ${DG_COLS.map((label, i) => `<span>${label}<i>${counts[i]}</i></span>`).join('')}
-    </div>
-    <div class="timeline dg-rail">
-      ${all.length ? '<div class="dg-rails"><i></i><i></i><i></i></div>' + all.map(digestRowHtml).join('')
-        : '<div class="dg-empty">这一天没有动态（可切换日期，或检查上方分类开关）</div>'}
-    </div>
+    <div class="dg-board"><div class="dg-inner" style="--cols: repeat(${N}, minmax(170px, 1fr)); min-width: ${N * 170}px">
+      <div class="dg-heads${layout === 'task' ? ' by-task' : ''}">${heads}</div>
+      <div class="timeline dg-rail">
+        ${all.length ? `<div class="dg-rails">${rails}</div>` + all.map((it) => digestRowHtml(it, laneOf(it))).join('')
+          : '<div class="dg-empty">这一天没有动态（可切换日期，或检查上方分类开关）</div>'}
+      </div>
+    </div></div>
     <div class="dg-sum-spacer"></div>`;
   const wrap = document.getElementById('dg-sum-wrap');
   wrap.innerHTML = summaryBoxHtml(all.length > 0);
@@ -1144,6 +1170,10 @@ function bindDigest() {
     if (att) { window.api.openAttachment(att.dataset.stored); return; }
     const chip = e.target.closest('.tl-chip[data-cat]');
     if (chip) { const k = chip.dataset.cat; App.tlFilter[k] = !App.tlFilter[k]; renderDigest(); renderSidebar(); return; }
+    const dgl = e.target.closest('[data-dgl]');
+    if (dgl) { App.state.settings.dgLayout = dgl.dataset.dgl; save(); renderDigest(); return; }
+    const dgo = e.target.closest('[data-dgo]');
+    if (dgo) { App.state.settings.dgColOrder = dgo.dataset.dgo; save(); renderDigest(); return; }
     const nav = e.target.closest('[data-dg]');
     if (nav) {
       const a = nav.dataset.dg, today = todayStr();

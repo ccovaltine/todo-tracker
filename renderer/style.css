@@ -642,26 +642,39 @@ body.pin-dragging .pin { transition: none; }
 .dg-task i { font-style: normal; color: var(--text-3); margin: 0 2px; }
 .dg-task b { color: var(--text-2); font-weight: 600; }
 .dg-task:hover b { color: var(--accent); }
-/* 动态三泳道：整行按全天时间自上而下对齐；每条泳道有自己的时间线，
-   事件挂在本泳道线上（圆点 + 延续线），其余泳道对应行留空 */
+/* 动态视图泳道/分列：整行按全天时间自上而下对齐，事件挂在自己列的线上，
+   其余列对应行留空。两种分组（按分类三泳道 / 按主任务分列）共用同一网格，
+   列模板由 --cols 变量下发；列多时（主任务模式）横向滚动 */
+/* 分段开关（iOS/macOS Segmented Control、Antd 式）：浅色轨道 + 浮起的活动滑块段 */
+.dg-seg { display: inline-flex; padding: 2px; border-radius: 9px; background: color-mix(in srgb, var(--text-3) 13%, var(--bg)); }
+.dg-seg button { border: none; background: none; padding: 4px 12px; border-radius: 7px; font-size: 12px; line-height: 1.4; color: var(--text-3); cursor: pointer; white-space: nowrap; }
+.dg-seg button:hover:not(.on) { color: var(--text-2); }
+.dg-seg button.on { background: var(--panel); color: var(--text); font-weight: 500; box-shadow: 0 1px 3px rgba(0, 0, 0, .16), 0 0 0 1px var(--border); }
+.dg-board { overflow-x: auto; }
+.dg-inner { width: 100%; }
+/* 列头（Trello/Notion 看板式）：每列一枚独立胶囊徽章，文字垂直居中，列间自然留白 */
 .dg-heads {
-  display: grid; grid-template-columns: repeat(3, 1fr); padding: 0 0 8px 10px;
-  margin-bottom: 10px; border-bottom: 1px solid var(--border);
+  display: grid; grid-template-columns: var(--cols, repeat(3, 1fr));
+  align-items: center; padding: 0 0 10px 10px; margin-bottom: 10px;
 }
-.dg-heads span { font-size: 12.5px; font-weight: 600; color: var(--text-2); text-align: center; }
+.dg-heads span {
+  display: block; margin: 0 5px; padding: 5px 12px; min-width: 0;
+  border-radius: 999px; background: var(--panel); border: 1px solid var(--border);
+  font-size: 12px; font-weight: 600; color: var(--text-2); text-align: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .dg-heads i { font-style: normal; font-weight: 400; font-size: 11px; color: var(--text-3); margin-left: 5px; }
+.dg-heads.by-task span { cursor: pointer; }
+.dg-heads.by-task span:hover { color: var(--accent); border-color: var(--accent); }
 .dg-rail { position: relative; padding-left: 10px; }
-.dg-rail .ev { display: grid; grid-template-columns: repeat(3, 1fr); padding-left: 0; }
-.dg-rail .ev::before { display: none; } /* 不画共用左轨，改由各泳道整线承担 */
+.dg-rail .ev { display: grid; grid-template-columns: var(--cols, repeat(3, 1fr)); padding-left: 0; }
+.dg-rail .ev::before { display: none; } /* 不画共用左轨，改由各列整线承担 */
 .dg-cell { position: relative; min-width: 0; padding-left: 32px; }
 .dg-cell .ev-dot { left: 3px; }
-/* 各泳道自己的时间线：一条从上到下贯穿整块的完整竖线（圆点叠在线上），
-   位置 = 左内边距 10px + 泳道宽 ×n + 12.5px（与圆点圆心对齐） */
+/* 各列自己的时间线：一条从上到下贯穿整块的完整竖线（圆点叠在线上），
+   位置 = 左内边距 10px + 列宽 ×k + 12.5px（与圆点圆心对齐），由 JS 按 --cols 生成 */
 .dg-rails { position: absolute; inset: 0; pointer-events: none; }
 .dg-rails i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--guide); }
-.dg-rails i:nth-child(1) { left: 22.5px; }
-.dg-rails i:nth-child(2) { left: calc((100% - 10px) / 3 + 22.5px); }
-.dg-rails i:nth-child(3) { left: calc((100% - 10px) * 2 / 3 + 22.5px); }
 .dg-empty { font-size: 12px; color: var(--text-3); padding: 8px 0 14px; }
 /* LLM 当日总结：动态视图底部悬浮框（锚定在主区域，不随内容滚动） */
 #dg-sum-wrap { position: absolute; left: 22px; right: 22px; bottom: 16px; z-index: 8; pointer-events: none; }
