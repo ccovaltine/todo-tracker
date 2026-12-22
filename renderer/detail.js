@@ -43,7 +43,7 @@ Detail.render = function (node) {
   while (e && e.parent) { path.unshift(e.parent.title); e = App.index.get(e.parent.id); }
   const crumb = path.length ? `<div class="d-crumb">${path.map(esc).join(' <i>›</i> ')} <i>›</i></div>` : '';
 
-  const visible = node.events.filter((ev) => ev.type !== 'today' && ev.type !== 'move' && !ev.hidden && App.tlFilter[evCat(ev.type)]);
+  const visible = node.events.filter((ev) => ev.type !== 'today' && ev.type !== 'move' && ev.type !== 'tag' && !ev.hidden && App.tlFilter[evCat(ev.type)]);
   const hiddenN = node.events.filter((ev) => ev.hidden && App.tlFilter[evCat(ev.type)]).length;
   const doneKids = node.children.filter((k) => k.completed).length;
   const info = getInfo(node.id);
@@ -196,8 +196,7 @@ Detail.bind = function (taskId) {
     const v = tagAdd.value.trim();
     t.tags = t.tags || [];
     if (v && !t.tags.includes(v)) {
-      t.tags.push(v);
-      addEvent(t, 'tag', `添加标签「${esc(v)}」`);
+      t.tags.push(v); // 标签增删属整理动作，不记入时间轴
       save(); refresh(); Detail.render(t);
     }
     const ninput = document.getElementById('d-tag-add');
@@ -208,7 +207,6 @@ Detail.bind = function (taskId) {
       const t = get(); if (!t) return;
       const v = b.dataset.tagdel;
       t.tags = (t.tags || []).filter((x) => x !== v);
-      addEvent(t, 'tag', `移除标签「${esc(v)}」`);
       save(); refresh(); Detail.render(t);
     };
   });

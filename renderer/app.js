@@ -16,7 +16,7 @@ const App = {
   _sumFold: false,             // 总结悬浮框是否收起
   _sumEdit: null,              // 正在手动编辑总结的日期（null = 非编辑态）
   _todayMark: null,            // 跨天检测
-  archTag: null,               // 归档视图的标签筛选（null = 全部）
+  tagFilter: { today: null, active: null, archived: null }, // 各视图的标签筛选（null = 全部；与折叠状态一样互相独立、仅内存不落盘）
   addingChild: null,            // 正在为其创建分项的节点 id
   dragId: null,
   tlFilter: { sub: true, status: true, file: true, attr: true, note: true },
@@ -248,11 +248,13 @@ function deleteNode(id) {
 }
 
 /* ---------- 今日视图：移出 / 加入 ---------- */
+/* todaySkip 记"移出当日"的日期串（YYYY-MM-DD）：仅当天生效，隔天自动回到今日视图；
+   旧数据的 true/false 布尔值与任何日期串都不相等，自然视为"非今日移出"，无需迁移 */
 function todaySkip(id) {
   const n = getTask(id); if (!n) return;
-  n.todaySkip = true;
+  n.todaySkip = todayStr();
   save(); refresh();
-  toast('已移出今日视图，可在「进行中」右键重新加入');
+  toast('已移出今日视图（仅今天，明天自动回来），也可在「进行中」右键重新加入');
 }
 
 function todayAdd(id) {
@@ -321,7 +323,7 @@ function subtreeHasMatch(n) { return nodeMatches(n) || n.children.some(subtreeHa
 function computeTodayFlags() {
   App._todayAncSkip = new Map(); // id -> 祖先链上是否有“今日不做”标记
   function walk(n, ancSkip) {
-    const s = ancSkip || !!n.todaySkip;
+    const s = ancSkip || n.todaySkip === todayStr();
     App._todayAncSkip.set(n.id, s);
     for (const c of n.children) walk(c, s);
   }
@@ -336,9 +338,9 @@ function abortedToday(n) {
   return n.status === 'active' && n.aborted && !!n.abortedAt
     && dstr(new Date(n.abortedAt)) === todayStr();
 }
-/* 属于今日集合：进行中、未完成未放弃（或当日完成/当日放弃）、自身及祖先均未“今日不做” */
+/* 属于今日集合：进行中、未完成未放弃（或当日完成/当日放弃）、自身及祖先今天均未“今日不做” */
 function inTodaySet(n) {
-  return n.status === 'active' && !n.todaySkip && !App._todayAncSkip.get(n.id)
+  return n.status === 'active' && n.todaySkip !== todayStr() && !App._todayAncSkip.get(n.id)
     && ((!n.completed && !n.aborted) || doneToday(n) || abortedToday(n));
 }
 /* 是否渲染：自身或子孙在今日集合（已完成父项作为上下文展示） */
@@ -347,6 +349,8 @@ function todayShow(n) { return inTodaySet(n) || n.children.some(todayShow); }
 function subtreeHasTag(n, tag) {
   return (n.tags || []).includes(tag) || n.children.some((c) => subtreeHasTag(c, tag));
 }
+/* 当前视图生效中的标签筛选（动态视图无标签筛选，恒为 null） */
+const viewTag = () => App.tagFilter[App.view] || null;
 
 /* 各视图下，节点 n 的可见子节点 */
 function visibleKids(n) {
@@ -362,11 +366,13 @@ function visibleRoots() {
   if (App.view === 'archived') {
     const out = [];
     (function walk(list) { for (const n of list) { if (n.status === 'archived') out.push(n); else walk(n.children); } })(App.state.roots);
-    const base = App.archTag ? out.filter((n) => subtreeHasTag(n, App.archTag)) : out;
+    const base = App.tagFilter.archived ? out.filter((n) => subtreeHasTag(n, App.tagFilter.archived)) : out;
     return noFilter() ? base : base.filter(nodeMatches);
   }
+  const tag = viewTag(); // 标签筛选与搜索/优先级/高亮可叠加（今日视图再叠加今日集合）
   return App.state.roots.filter((r) => {
     if (r.status !== 'active') return false;
+    if (tag && !subtreeHasTag(r, tag)) return false;
     if (App.view === 'today') return todayShow(r) && (noFilter() || subtreeHasMatch(r));
     return noFilter() || subtreeHasMatch(r);
   });
@@ -417,7 +423,7 @@ function rowHtml(n, level) {
     ${kids.length ? `<button class="caret ${collapsed ? '' : 'open'}" data-act="fold" data-id="${n.id}">▸</button>` : '<span class="caret none"></span>'}
     <button class="tick ${n.completed ? 'ok' : ''} ${n.aborted ? 'abort' : ''}" data-act="tick" data-id="${n.id}" title="${n.aborted ? '已放弃 · 点击标记完成' : '完成/恢复'}">${n.completed ? '✓' : (n.aborted ? '⊘' : '')}</button>
     <div class="t-main" data-act="open" data-id="${n.id}">
-      <div class="t-title">${esc(n.title)}</div>
+      <div class="t-title"><span class="t-title-text">${esc(n.title)}</span>${(n.tags || []).length ? `<span class="t-tags" title="${esc(n.tags.join('、'))}">${n.tags.map((t) => `<i>${esc(t)}</i>`).join('')}</span>` : ''}</div>
       <div class="t-meta">${sub}${prog}${dueBadge(n)}
         ${hasNote ? '<span title="有备注">🗎</span>' : ''}
         ${atts ? `<span title="节点产物 ${atts} 个">📎 ${atts}</span>` : ''}
@@ -458,29 +464,49 @@ function archiveGroups(roots) {
   return keys.map((k) => { const g = map.get(k); return [g.label, g.list, 'grp:' + k]; });
 }
 
-/* 归档视图标签筛选栏：统计全部已归档主项（不受搜索/标签筛选影响，保持计数稳定） */
-function archivedTagBar() {
-  const nodes = [];
-  (function walk(list) { for (const n of list) { if (n.status === 'archived') nodes.push(n); else walk(n.children); } })(App.state.roots);
+/* 标签筛选栏（今日 / 进行中 / 归档三视图通用）：
+   统计当前视图全部主项（顶层粒度，分项的标签归入其主项）；
+   计数不受搜索/优先级/高亮/标签筛选影响，保持稳定（与归档视图原行为一致） */
+function viewTagNodes() {
+  if (App.view === 'archived') {
+    const out = [];
+    (function walk(list) { for (const n of list) { if (n.status === 'archived') out.push(n); else walk(n.children); } })(App.state.roots);
+    return out;
+  }
+  const roots = App.state.roots.filter((r) => r.status === 'active');
+  return App.view === 'today' ? roots.filter(todayShow) : roots;
+}
+/* mode: 'bar' = 归档独立标签栏（带「🏷 标签」字样与「全部」按钮）；
+   'inline' = 今日/进行中并入分组标题行（与「今日相关/进行中 · N」同行，无标签字样） */
+function tagBarHtml(mode) {
+  if (!(App.view in App.tagFilter)) return ''; // 动态视图无标签筛选栏
+  const nodes = viewTagNodes();
   const names = new Set();
-  for (const n of nodes) for (const t of n.tags || []) names.add(t);
+  const collect = (n) => { for (const t of n.tags || []) names.add(t); n.children.forEach(collect); };
+  nodes.forEach(collect); // 分项打的标签也收入（与筛选的子树口径一致）
   if (!names.size) return '';
+  const cur = viewTag();
   const entries = [...names].map((t) => [t, nodes.filter((n) => subtreeHasTag(n, t)).length])
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
   const chips = entries.map(([t, c]) =>
-    `<button class="atag ${App.archTag === t ? 'on' : ''}" data-atag="${esc(t)}">${esc(t)}<i>${c}</i></button>`).join('');
-  return `<div class="atag-bar"><span class="atag-label">🏷 标签</span><button class="atag ${App.archTag ? '' : 'on'}" data-atag="">全部</button>${chips}</div>`;
+    `<button class="atag ${cur === t ? 'on' : ''}" data-atag="${esc(t)}">${esc(t)}<i>${c}</i></button>`).join('');
+  if (mode === 'inline') return chips; // 点已选中的标签即取消，无需「全部」
+  return `<div class="atag-bar"><span class="atag-label">🏷 标签</span><button class="atag ${cur ? '' : 'on'}" data-atag="">全部</button>${chips}</div>`;
 }
 
 function renderList() {
   const box = document.getElementById('task-list');
   const roots = visibleRoots();
-  const tagBar = App.view === 'archived' ? archivedTagBar() : '';
+  const tag = viewTag();
+  const tagBar = App.view === 'archived' ? tagBarHtml('bar') : '';
+  const inlineTags = (App.view === 'today' || App.view === 'active') ? tagBarHtml('inline') : '';
   if (!roots.length) {
-    box.innerHTML = tagBar + `<div class="empty-hint">${
-      App.view === 'archived' ? (noFilter() && !App.archTag ? '还没有归档的事项' : '没有符合筛选条件的归档事项')
-      : App.view === 'today' ? '今日暂无待办 — 所有未完成事项都会显示在这里，也可在「进行中」右键加入'
-      : (noFilter() ? '暂无事项，用上方输入框添加一个吧' : '没有符合筛选条件的事项')}</div>`;
+    box.innerHTML = tagBar
+      + (inlineTags ? `<div class="group-title atag-inline">${inlineTags}</div>` : '') // 保留取消筛选的入口
+      + `<div class="empty-hint">${
+      App.view === 'archived' ? (noFilter() && !tag ? '还没有归档的事项' : '没有符合筛选条件的归档事项')
+      : App.view === 'today' ? (noFilter() && !tag ? '今日暂无待办 — 所有未完成事项都会显示在这里，也可在「进行中」右键加入' : '没有符合筛选条件的今日事项')
+      : (noFilter() && !tag ? '暂无事项，用上方输入框添加一个吧' : '没有符合筛选条件的事项')}</div>`;
     return;
   }
   let html = tagBar;
@@ -493,7 +519,7 @@ function renderList() {
       html += `<div class="group-title grp" data-grp="${key}"><span class="g-caret ${closed ? '' : 'open'}">▸</span>${esc(name)} · ${list.length}</div>`;
       if (closed) continue;
     } else {
-      html += `<div class="group-title">${esc(name)} · ${list.length}</div>`;
+      html += `<div class="group-title atag-inline"><span>${esc(name)} · ${list.length}</span>${inlineTags}</div>`;
     }
     for (const r of list) html += rowHtml(r, 1);
   }
@@ -862,7 +888,8 @@ function digestItems(day = App.digestDate, raw = false) {
   function walk(n, path, root) {
     const p = path.concat(n.title);
     for (const ev of n.events) {
-      if (ev.type === 'today' || ev.type === 'move' || ev.hidden) continue;
+      // 标签增删属整理动作而非工作动态，不进动态视图（任务自身时间轴仍保留）
+      if (ev.type === 'today' || ev.type === 'move' || ev.type === 'tag' || ev.hidden) continue;
       if (dstr(new Date(ev.ts)) !== day) continue;
       items.push({ ev, node: n, path: p, root }); // root＝顶层主任务（按主任务分列时的分组键）
     }
@@ -1280,8 +1307,12 @@ function bindEvents() {
   });
 
   document.getElementById('task-list').addEventListener('click', (e) => {
-    const tagBtn = e.target.closest('[data-atag]'); // 归档视图标签筛选
-    if (tagBtn) { App.archTag = tagBtn.dataset.atag || null; renderList(); return; }
+    const tagBtn = e.target.closest('[data-atag]'); // 标签筛选（今日 / 进行中 / 归档视图通用）
+    if (tagBtn) {
+      const t = tagBtn.dataset.atag || null;
+      App.tagFilter[App.view] = t && App.tagFilter[App.view] === t ? null : t; // 再点一次已选中的标签 = 取消筛选
+      renderList(); return;
+    }
     const grp = e.target.closest('[data-grp]'); // 归档分组头：折叠/展开
     if (grp) {
       const set = App.collapsed.archived;
@@ -1425,7 +1456,9 @@ window.addEventListener('load', async () => {
     if (!p.size) p.size = 'l';
   }
 }
-  (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; n.aborted = !!n.aborted; n.abortedAt = n.abortedAt || null; normTags(n.children); } })(App.state.roots);
+  (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; n.aborted = !!n.aborted; n.abortedAt = n.abortedAt || null;
+    if (n.events && n.events.some((e) => e.type === 'tag')) n.events = n.events.filter((e) => e.type !== 'tag'); // 标签增删不再记录：清掉历史遗留
+    normTags(n.children); } })(App.state.roots);
   if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
   if (!App.state.settings.pinGrayDef) { // 一次性：默认纸色由主题纸色改为灰，历史便签跟随

@@ -141,6 +141,11 @@ body { display: flex; flex-direction: column; }
 }
 .group-title.grp { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
 .group-title.grp:hover { color: var(--text-2); }
+/* 今日/进行中：标签筛选并入分组标题行（无「标签」字样，与「今日相关/进行中 · N」同行）。
+   间距遵循 Material/Notion 胶囊组规范：胶囊之间 6px 紧凑，标题→首枚胶囊再加 8px（组内 < 组间） */
+.group-title.atag-inline { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.group-title.atag-inline > span:first-child { flex: none; margin-right: 8px; }
+.group-title.atag-inline .atag { font-weight: 400; letter-spacing: normal; }
 .g-caret { display: inline-block; font-size: 11px; transition: transform .15s; }
 .g-caret.open { transform: rotate(90deg); }
 
@@ -181,12 +186,20 @@ body { display: flex; flex-direction: column; }
 .task.p0 { border-left-color: var(--p0); }
 .task.p1 { border-left-color: var(--p1); }
 .task.p2 { border-left-color: var(--p2); }
-.task.lvl2 .t-title, .task.lvl3 .t-title { font-size: 13px; font-weight: 400; }
-.task.done .t-title { color: var(--text-3); text-decoration: line-through; }
+.task.lvl2 .t-title-text, .task.lvl3 .t-title-text { font-size: 13px; font-weight: 400; }
+.task.done .t-title-text { color: var(--text-3); text-decoration: line-through; }
 /* 放弃态：虚线删除线区别于完成（实线），灰底 ⊘ 标记 */
-.task.aborted .t-title {
+.task.aborted .t-title-text {
   color: var(--text-3); text-decoration: line-through;
   text-decoration-style: dashed; text-decoration-color: var(--text-3);
+}
+/* 标题右侧的行内标签：小号胶囊，不随完成/放弃划线 */
+.t-tags { display: inline-flex; align-items: center; gap: 4px; overflow: hidden; }
+.t-tags i {
+  font-style: normal; flex: none; white-space: nowrap;
+  font-size: 10.5px; line-height: 17px; padding: 0 7px;
+  border-radius: 999px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--text-3);
 }
 .tick.abort { background: var(--text-3); border-color: var(--text-3); }
 .tick.abort:hover { background: var(--ok); border-color: var(--ok); }
@@ -223,7 +236,9 @@ body { display: flex; flex-direction: column; }
 .tick.ok { background: var(--ok); border-color: var(--ok); }
 
 .t-main { flex: 1; min-width: 0; }
-.t-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 标题行 = 弹性行：标题文本可收缩省略（移入 .t-title-text），标签胶囊固定在右侧不被挤压 */
+.t-title { font-weight: 500; display: flex; align-items: center; gap: 6px; }
+.t-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .t-meta { display: flex; gap: 8px; align-items: center; margin-top: 2px; font-size: 11.5px; color: var(--text-3); flex-wrap: wrap; }
 .t-lvl {
   font-size: 10px; background: var(--bg); border: 1px solid var(--border);

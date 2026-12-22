@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, protocol, shell, net, session } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, shell, net, session, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -10,6 +10,21 @@ const DATA_FILE = () => path.join(app.getPath('userData'), 'data.json');
 const SETTINGS_FILE = () => path.join(app.getPath('userData'), 'settings.json');
 const ATTACH_DIR = () => path.join(app.getPath('userData'), 'attachments');
 const SUM_DIR = () => path.join(app.getPath('userData'), 'summaries');
+// 窗口状态：记住上次大小/位置/最大化，下次启动原样恢复
+const WIN_STATE_FILE = () => path.join(app.getPath('userData'), 'window-state.json');
+function loadWinState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(WIN_STATE_FILE(), 'utf-8'));
+    if (![s.x, s.y, s.width, s.height].every(Number.isFinite)) return null;
+    // 多显示器安全：保存的位置必须仍落在某块屏幕的工作区内（比如拔掉了外接屏），否则回默认
+    const onScreen = screen.getAllDisplays().some((d) => {
+      const a = d.workArea;
+      return s.x >= a.x && s.y >= a.y && s.x < a.x + a.width && s.y < a.y + a.height;
+    });
+    if (!onScreen) return null;
+    return { x: s.x, y: s.y, width: Math.max(980, s.width), height: Math.max(640, s.height), maximized: !!s.maximized };
+  } catch (e) { return null; }
+}
 
 // 应用更名（事项追踪 → 迹序）：userData 目录随 productName 变化，首次启动时迁移旧数据
 // 注意 Electron 可能在 main.js 执行前就创建好新目录（缓存等），因此以 data.json 是否存在为准
@@ -57,9 +72,11 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 function createWindow() {
+  const saved = loadWinState();
   const win = new BrowserWindow({
-    width: 1280,
-    height: 820,
+    width: saved ? saved.width : 1280,
+    height: saved ? saved.height : 820,
+    ...(saved ? { x: saved.x, y: saved.y } : {}), // 无存档时由系统默认居中
     minWidth: 980,
     minHeight: 640,
     title: '迹序',
@@ -74,6 +91,14 @@ function createWindow() {
       nodeIntegration: false,
       backgroundThrottling: false // 后台/最小化时定时器不节流：save() 防抖必须准时落盘，否则退出丢数据
     }
+  });
+  if (saved && saved.maximized) win.maximize(); // 上次是最大化则直接最大化打开
+  // 关闭时记住窗口状态；最大化时记"正常态"边界（getNormalBounds），恢复时尺寸不被最大化串台
+  win.on('close', () => {
+    try {
+      const b = win.getNormalBounds();
+      fs.writeFileSync(WIN_STATE_FILE(), JSON.stringify({ x: b.x, y: b.y, width: b.width, height: b.height, maximized: win.isMaximized() }));
+    } catch (e) { /* 状态写失败不影响退出 */ }
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   return win;
