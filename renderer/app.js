@@ -241,6 +241,11 @@ function deleteNode(id) {
   })(e.node);
   const arr = siblingArr(e.parent);
   const i = arr.findIndex((x) => x.id === id);
+  // 删除分项在父项时间轴留痕（子树自身的记录随节点移除，父项是唯一记录点）；顶层主项无父项，整树移除
+  if (e.parent) {
+    const desc = countDesc(e.node);
+    addEvent(e.parent, 'subtask-del', `删除分项：${esc(e.node.title)}${desc ? `（含 ${desc} 个子分项）` : ''}`);
+  }
   if (i >= 0) arr.splice(i, 1);
   files.forEach((f) => window.api.deleteAttachment(f));
   if (App.selectedId === id) { App.selectedId = null; Detail.close(); renderList(); }
@@ -999,6 +1004,52 @@ function renderDigest() {
 }
 
 /* ---------- LLM 当日总结（动态视图底部悬浮框）---------- */
+/* 应用固定段：语境 + 日期 + 分类语义（"新建分项 ≠ 已完成"等关键判断的根基，不开放修改）。
+   弹层中以灰色只读形式展示（日期位显示「（当天）」） */
+function sumPromptFixedLines(day) {
+  return [
+    '以下是一名用户在待办事项应用「迹序」中某一天的全部工作动态记录，格式为「时间 [分类] 事项路径：内容」。',
+    `日期：${day}`,
+    '',
+    '分类语义（总结时必须严格遵守）：',
+    '- [分项动态] 新建/删除了子待办：仅表示「计划要做这件事」，绝不代表已经做了（例：「添加分项：推送到xx」= 计划稍后推送，实际尚未推送）',
+    '- [状态变更] 事项状态翻转：只有其中的「标记完成」才代表该项工作实际做完；「标记放弃」= 综合考虑后决定不做（未完成），属于决策记录，不算完成；「恢复进行中」表示重新打开',
+    '- [属性修改] 创建事项或调整标题/优先级/截止日期/标签等，属于规划与整理动作，不是执行',
+    '- [节点产物] 留存的截图/文件等工作产出',
+    '- [备注] 工作过程中写下的文字记录',
+  ];
+}
+/* 模式一默认指令尾：三段式输出结构 + "新建≠完成"铁律 */
+const SUM_PROMPT_DEFAULT = [
+  '请用中文按以下固定结构输出总结（正文直接以【当日主线】开头；某段没有内容就整段省略，不要写「无」凑数）：',
+  '【当日主线】一句话概括当天工作主线。',
+  '【已完成 / 进展】实际完成的事项与取得的进展——仅限有「标记完成」事件或有明确产出记录的，每条一行以 - 开头。',
+  '【待完成 / 跟进】尚未完成、需要后续跟进的事项——当天新建的计划、进行中的工作、遗留问题，每条一行以 - 开头。',
+  '严禁把「新建待办」或「调整属性」表述为「完成了某事」：一项工作只有存在对应的「标记完成」事件才算完成；只有计划没有完成记录的事项，只能放在【待完成 / 跟进】段。',
+  '不要复述动态原文，不要客套话。',
+];
+/* 模式二示例模板 */
+const SUM_PROMPT_TPL_EXAMPLE = [
+  '你是我的工作助理。以下是 {日期} 我在待办应用「迹序」里的全部动态：',
+  '{记录}',
+  '注意：其中「分项动态」表示新建/删除子待办，只是计划而非完成；只有「标记完成」才算做完；「标记放弃」是决定不做。',
+  '请用中文输出三段：【主线】【已完成】【待跟进】，每条以 - 开头，不复述原文、不客套。',
+].join('\n');
+/* 提示词组装。settings.sumPrompt 两种形态：
+   对象 { mode: 'tail'|'tpl', tail, tpl }（两模式草稿各自保留）；字符串为旧格式兼容（含 {记录} 视为模板）。
+   模式一（tail）：固定段 + 当天动态 + 指令尾（空 = 默认三段式）；
+   模式二（tpl）：用户全文即完整提示词，{记录}/{日期} 占位替换，应用不附加任何内容 */
+function buildSumPrompt(day, lines) {
+  const sp = App.state.settings.sumPrompt;
+  const cfg = typeof sp === 'string'
+    ? (sp.includes('{记录}') ? { mode: 'tpl', tpl: sp } : { mode: 'tail', tail: sp })
+    : (sp && typeof sp === 'object' ? sp : {});
+  const tpl = (cfg.tpl || '').trim(), tail = (cfg.tail || '').trim();
+  if (cfg.mode === 'tpl' && tpl) {
+    return tpl.replace(/\{记录\}/g, lines.join('\n')).replace(/\{日期\}/g, day);
+  }
+  return [...sumPromptFixedLines(day), '', ...lines, '', tail || SUM_PROMPT_DEFAULT.join('\n')].join('\n');
+}
 function llmCfg() {
   // 配置统一由主进程 llm:detect 给出：手动 settings.json 优先，其次 CC-Switch / Claude Code
   return App._ccLLM || null;
@@ -1027,26 +1078,7 @@ async function generateSummary(day, force = false) {
     const body = it.ev.type === 'attachment' ? `添加节点产物 ${(it.ev.file && it.ev.file.name) || ''}` : (it.ev.text || '');
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())} [${cat}] ${it.path.join(' › ')}：${body}`;
   });
-  let prompt = [
-    '以下是一名用户在待办事项应用「迹序」中某一天的全部工作动态记录，格式为「时间 [分类] 事项路径：内容」。',
-    `日期：${day}`,
-    '',
-    '分类语义（总结时必须严格遵守）：',
-    '- [分项动态] 新建/删除了子待办：仅表示「计划要做这件事」，绝不代表已经做了（例：「添加分项：推送到xx」= 计划稍后推送，实际尚未推送）',
-    '- [状态变更] 事项状态翻转：只有其中的「标记完成」才代表该项工作实际做完；「标记放弃」= 综合考虑后决定不做（未完成），属于决策记录，不算完成；「恢复进行中」表示重新打开',
-    '- [属性修改] 创建事项或调整标题/优先级/截止日期/标签等，属于规划与整理动作，不是执行',
-    '- [节点产物] 留存的截图/文件等工作产出',
-    '- [备注] 工作过程中写下的文字记录',
-    '',
-    ...lines,
-    '',
-    '请用中文按以下固定结构输出总结（正文直接以【当日主线】开头；某段没有内容就整段省略，不要写「无」凑数）：',
-    '【当日主线】一句话概括当天工作主线。',
-    '【已完成 / 进展】实际完成的事项与取得的进展——仅限有「标记完成」事件或有明确产出记录的，每条一行以 - 开头。',
-    '【待完成 / 跟进】尚未完成、需要后续跟进的事项——当天新建的计划、进行中的工作、遗留问题，每条一行以 - 开头。',
-    '严禁把「新建待办」或「调整属性」表述为「完成了某事」：一项工作只有存在对应的「标记完成」事件才算完成；只有计划没有完成记录的事项，只能放在【待完成 / 跟进】段。',
-    '不要复述动态原文，不要客套话。',
-  ].join('\n');
+  let prompt = buildSumPrompt(day, lines);
   if (prompt.length > 24000) prompt = prompt.slice(0, 24000) + '\n…（内容过长已截断）';
   let r;
   try { r = await window.api.llmSummarize({ base: cfg.base, key: cfg.key || '', model: cfg.model, prompt }); }
@@ -1108,6 +1140,11 @@ function openLLMPop(trigger) {
   if (!pop) { pop = document.createElement('div'); pop.id = 'llm-pop'; document.body.appendChild(pop); }
   const det = App._ccLLM;
   const v = (k) => (det ? det[k] : '') || '';
+  // 归一化总结提示词配置：对象（{ mode, tail, tpl }）为现行格式；字符串为旧格式兼容（含 {记录} 视为模板）
+  const spRaw = App.state.settings.sumPrompt;
+  const cfg = typeof spRaw === 'string'
+    ? (spRaw.includes('{记录}') ? { mode: 'tpl', tail: '', tpl: spRaw } : { mode: 'tail', tail: spRaw, tpl: '' })
+    : (spRaw || { mode: 'tail', tail: '', tpl: '' });
   pop.innerHTML = `
     <div class="llm-title">模型 API（用于当日总结）</div>
     <div class="llm-note">${det
@@ -1116,6 +1153,24 @@ function openLLMPop(trigger) {
     <label>接口地址 Base URL<input id="llm-base" type="text" placeholder="https://… " value="${esc(v('base'))}"></label>
     <label>API Key<input id="llm-key" type="password" placeholder="sk-…" value="${esc(v('key'))}"></label>
     <label>模型<input id="llm-model" type="text" placeholder="如 glm-5.3" value="${esc(v('model'))}"></label>
+    <label>总结提示词</label>
+    <div class="dg-seg sum-pmode">
+      <button type="button" data-pmode="tail">模式一 · 只改输出要求</button>
+      <button type="button" data-pmode="tpl">模式二 · 完全自定义</button>
+    </div>
+    <div class="sum-pane" data-pane="tail">
+      <div class="sum-note">以下灰色内容由应用自动提供（含当天全部动态记录），不可修改：</div>
+      <div class="sum-fixed-view">${esc(sumPromptFixedLines('（当天）').join('\n') + '\n…（此处自动拼入当天全部动态记录）')}</div>
+      <textarea id="llm-sum-tail" placeholder="自定义输出要求，追加在动态记录之后；留空使用内置默认三段式（当日主线 / 已完成·进展 / 待完成·跟进）">${esc(cfg.tail || '')}</textarea>
+    </div>
+    <div class="sum-pane hidden" data-pane="tpl">
+      <div class="sum-note">你的全文即完整提示词：{记录}＝当天全部动态、{日期}＝日期。应用不再附加分类语义等任何说明（如「新建分项只是计划、非完成」），需要请自行写明。</div>
+      <textarea id="llm-sum-tpl" placeholder="提示词全文，可点击下方「填入示例」参考">${esc(cfg.tpl || '')}</textarea>
+    </div>
+    <div class="llm-prompt-bar">
+      <button class="cf-btn" id="llm-prompt-fill">填入默认</button>
+      <button class="cf-btn" id="llm-prompt-clear">清空</button>
+    </div>
     <div class="llm-bar">
       <button class="cf-btn primary" id="llm-save">保存</button>
       <button class="cf-btn" id="llm-cancel">取消</button>
@@ -1148,12 +1203,37 @@ function openLLMPop(trigger) {
       const r = await window.api.llmWriteConfig(nv.base, nv.key, nv.model).catch((e) => ({ error: e.message || String(e) }));
       if (!r || r.error) { toast('保存失败：' + ((r && r.error) || '未知错误')); return; }
       App._ccLLM = await window.api.llmDetect().catch(() => null); // 立即生效
+      // 总结提示词：随 data.json 保存（偏好，非密钥）；两模式草稿各自保留，都为空 = 用内置默认
+      const tail = pop.querySelector('#llm-sum-tail').value.replace(/\s+$/, '');
+      const tpl = pop.querySelector('#llm-sum-tpl').value.replace(/\s+$/, '');
+      App.state.settings.sumPrompt = (tail || tpl) ? { mode: sumMode(), tail, tpl } : null;
+      save();
       closeLLMPop();
       if (App.view === 'digest') { App._sumTried.delete(App.digestDate); renderDigest(); }
       toast(nv.base ? '已保存到 settings.json' : '已恢复自动检测');
     } else {
       toast('Base URL 与 API Key 需同时填写（或同时清空）');
     }
+  };
+  // 模式切换：分段控件高亮 + 面板显隐 + 「填入」按钮文案跟随
+  const sumMode = () => {
+    const on = pop.querySelector('.sum-pmode button.on');
+    return on ? on.dataset.pmode : 'tail';
+  };
+  const setSumMode = (mode) => {
+    pop.querySelectorAll('.sum-pmode button').forEach((b) => b.classList.toggle('on', b.dataset.pmode === mode));
+    pop.querySelectorAll('.sum-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== mode));
+    pop.querySelector('#llm-prompt-fill').textContent = mode === 'tail' ? '填入默认' : '填入示例';
+  };
+  pop.querySelectorAll('.sum-pmode button').forEach((b) => { b.onclick = () => setSumMode(b.dataset.pmode); });
+  setSumMode(cfg.mode === 'tpl' ? 'tpl' : 'tail');
+  pop.querySelector('#llm-prompt-fill').onclick = () => {
+    const active = pop.querySelector('.sum-pane:not(.hidden) textarea');
+    if (active) active.value = active.id === 'llm-sum-tail' ? SUM_PROMPT_DEFAULT.join('\n') : SUM_PROMPT_TPL_EXAMPLE;
+  };
+  pop.querySelector('#llm-prompt-clear').onclick = () => {
+    const active = pop.querySelector('.sum-pane:not(.hidden) textarea');
+    if (active) active.value = '';
   };
   pop.querySelector('#llm-cancel').onclick = closeLLMPop;
 }
