@@ -1,0 +1,601 @@
+/* ============ 迹序 · 动态记录层核心（纯函数，无 DOM 依赖）============
+   M1 改造（spec v2.3 §2/§5/§6）：
+   - CONFIG：全部可调常量集中于此（立项合并窗口 / 总结截断阈值 / 标记符号 / R5 词表占位）
+   - migrateData：旧数据（v2，node.events 数组）→ 新数据（v3，顶层扁平 eventLog + 节点 status 枚举），
+     幂等可重跑；原始 node.events 数组只读保留
+   - buildSnapshot / buildDayStats：R6 读时聚合（过滤回声 → 按 node_id 分组 → 状态折叠 →
+     立项合并 planned_subitems → coverage + 语义统计），总结输入的唯一来源
+   - digestUnits：动态视图语义单元（顶层立项 120s 内的子项创建合并展示，事件仍逐条落库）
+   供 app.js / detail.js 以全局 Core 引用；Node 环境下 module.exports 供纯函数测试。 */
+'use strict';
+
+const Core = (() => {
+
+  /* ---------- 集中配置 ---------- */
+  const CONFIG = {
+    PROJECT_WINDOW_MS: 120000,  // 立项合并窗口：顶层 node.created 后 120s 内的直接子级创建并入 planned_subitems（仅展示层）
+    SUM_TRUNCATE: 32000,        // 总结提示词截断阈值（JSON 快照比旧行文本费字，由 24000 上调）
+    MARK_SYMBOL: '#',           // R4 引用标记符号（M2 启用，先占位）
+    R5_WAITING_WORDS: ['等待', '待确认', '待回归', '待合入', '卡在', '阻塞', '需要重新', '需重新', '还差'], // M3 占位
+    R5_DONE_WORDS: ['已合入', '已完成', '搞定', '已上线', '闭环'],                                             // M3 占位
+  };
+
+  const STATUSES = ['todo', 'doing', 'waiting', 'done', 'dropped'];
+  const isTerminal = (s) => s === 'done' || s === 'dropped';
+
+  /* ---------- 时间工具（自包含，不依赖 app.js）---------- */
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dayStrOf = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const dayOf = (iso) => dayStrOf(new Date(iso));            // 事件 ISO 串 → 本地日期串
+  const tsOf = (e) => Date.parse(e.occurred_at);             // 事件 → 毫秒时间戳（排序/窗口用）
+  function isoFromMs(ms) {
+    const d = new Date(ms), o = -d.getTimezoneOffset();
+    const sg = o >= 0 ? '+' : '-', a = Math.abs(o);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}${sg}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
+  }
+  const hhmmOf = (iso) => { const d = new Date(iso); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+  const dayEndMs = (day) => new Date(day + 'T23:59:59.999').getTime();
+
+  /* 旧事件 text 里 esc() 过的标题还原（esc 只处理 5 个字符，逆变换无损） */
+  const unesc = (s) => String(s ?? '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+  /* ---------- 事件分类（时间轴五分类，供 detail/动态视图共用）---------- */
+  /* 与旧版类别对齐：顶层创建/属性 → attr；子级创建/删除 → sub；状态与归档 → status；产物 → file；备注 → note */
+  function evCatOf(e) {
+    switch (e.type) {
+      case 'note.added': return 'note';
+      case 'status.changed':
+      case 'archived.changed': return 'status';
+      case 'node.created': return e.parent_id ? 'sub' : 'attr';
+      case 'node.deleted': return e.parent_id ? 'sub' : 'attr';
+      case 'attachment.added': return 'file';
+      default: return 'attr'; // node.renamed / due.changed / attr.echo / 未知
+    }
+  }
+
+  /* 事件展示文案（由 payload 派生；迁移事件经此还原旧版措辞）。
+     parentTitle 由调用方传入（按 parent_id 现查，父项已删时回退 payload.parent_title） */
+  function evLabel(e, parentTitle) {
+    const p = e.payload || {};
+    switch (e.type) {
+      case 'node.created': {
+        if (e.parent_id) {
+          const t = parentTitle != null ? parentTitle : (p.parent_title != null ? p.parent_title : '…');
+          return `创建为「${t}」的分项`;
+        }
+        return '创建事项' + (p.due_at ? `，截止 ${p.due_at}` : '');
+      }
+      case 'node.renamed': return `修改标题：「${p.from}」→「${p.to}」`;
+      case 'node.deleted': return (e.parent_id ? '删除分项：' : '删除主项：') + `${p.title}${p.descendant_count ? `（含 ${p.descendant_count} 个子分项）` : ''}`;
+      case 'status.changed': {
+        if (p.to === 'done') return '标记完成';
+        if (p.to === 'dropped') return '标记放弃（无需完成）';
+        if (p.to === 'doing' && (p.from === 'done' || p.from === 'dropped')) return '恢复进行中';
+        if (p.to === 'doing' && p.trigger === 'auto_first_note') return '开始进行（首条备注）';
+        if (p.to === 'waiting') return '设为等待中' + (p.waiting_on ? `：${p.waiting_on}` : '');
+        return `状态：${p.from ?? '?'} → ${p.to}`;
+      }
+      case 'archived.changed': return p.to ? `归档${p.with_descendants ? '（含分项）' : ''}` : '从归档恢复';
+      case 'due.changed': return p.to ? `设置截止日期：${p.to}` : `清除截止日期${p.from ? `（原 ${p.from}）` : ''}`;
+      case 'attachment.added': return `添加节点产物：${p.name}`;
+      case 'note.added': return p.text || '';
+      case 'attr.echo': {
+        if (p.field === 'priority') return `优先级：${p.from} → ${p.to}`;
+        if (p.field === 'highlight') return p.to ? '设为高亮' : '取消高亮';
+        if (p.field === 'created_as') return `创建为「${p.to}」的分项`;
+        if (p.field === 'legacy_update') return String(p.to ?? '');
+        return `${p.field ?? '属性'}：${p.from ?? ''} → ${p.to ?? ''}`;
+      }
+      default: return e.type;
+    }
+  }
+
+  /* ================= 旧数据迁移（§5，幂等）=================
+     输入旧 data（v≤2，node.events 数组 + completed/aborted 布尔 + status:'active'|'archived'），
+     返回 { data, warnings }：新 data（v=3，顶层 eventLog + 节点 status 枚举 + archived 正交位）。
+     原始 node.events 数组原样保留（只读，不再写入/渲染）。 */
+  function migrateData(input) {
+    const warnings = [];
+    if (!input || typeof input !== 'object') return { data: { v: 3, roots: [], eventLog: [], settings: {} }, warnings };
+    if (input.v >= 3 && Array.isArray(input.eventLog)) return { data: input, warnings }; // 已迁移，幂等
+    const data = JSON.parse(JSON.stringify(input)); // 深拷贝，纯函数不改动入参
+    const out = [];
+    const mk = (ev, type, origin, payload, extra) => Object.assign(
+      { id: ev.id || uid(), type, origin, occurred_at: isoFromMs(ev.ts), recorded_at: isoFromMs(ev.ts), node_id: null, parent_id: null, payload: payload || {} },
+      ev.hidden ? { hidden: true } : {}, extra || {});
+
+    /* ---- 逐节点：字段迁移 + 事件映射 ---- */
+    const nodesById = new Map();
+    (function walkReg(list) { for (const n of list || []) { nodesById.set(n.id, n); walkReg(n.children || []); } })(data.roots);
+
+    for (const node of nodesById.values()) {
+      const oldEvents = Array.isArray(node.events) ? node.events.slice().sort((a, b) => a.ts - b.ts) : [];
+      const hasNoteBefore = (ts) => oldEvents.some((ev) => ev.type === 'note' && ev.ts <= ts);
+      const hasAnyNote = oldEvents.some((ev) => ev.type === 'note');
+
+      /* 1) 事件映射（时间序），同时顺带仿真工作流状态 */
+      let sim = null; // null = 尚无状态事件，基线未知
+      const subPairs = []; // { ts, title }：父项上的 subtask-add，稍后与子节点 created 回声按时间配对
+      for (const ev of oldEvents) {
+        const text = String(ev.text || '');
+        switch (ev.type) {
+          case 'note':
+            if (text === '更新备注') { // 旧版占位（原 migrateLegacyNotes 的改型对象）
+              out.push(mk(ev, 'attr.echo', 'system', { field: 'legacy_update', from: null, to: '更新了备注（旧版记录）' }, { node_id: node.id }));
+              break;
+            }
+            out.push(mk(ev, 'note.added', 'user', { text }, { node_id: node.id }));
+            break;
+          case 'subtask-add': { // 父项视角「添加分项：X」→ 子节点的 node.created（R1：一条 user 事件）
+            const title = unesc(text.replace(/^添加分项：/, ''));
+            subPairs.push({ ts: ev.ts, title, ev });
+            break;
+          }
+          case 'subtask-del': { // 父项留痕 → node.deleted 挂被删子树根（旧数据无其 ID，用合成 id）
+            const m = text.match(/^删除分项：(.*?)(?:（含 (\d+) 个子分项）)?$/);
+            const title = unesc(m ? m[1] : text.replace(/^删除分项：/, ''));
+            out.push(mk(ev, 'node.deleted', 'user', { title, descendant_count: m && m[2] ? Number(m[2]) : 0 },
+              { node_id: 'del_' + (ev.id || uid()), parent_id: node.id }));
+            break;
+          }
+          case 'created': {
+            if (text.startsWith('创建为')) { // 子节点创建回声 → attr.echo（system，默认不可见）
+              const t = unesc(text.replace(/^创建为「/, '').replace(/」的分项$/, ''));
+              out.push(mk(ev, 'attr.echo', 'system', { field: 'created_as', from: null, to: t }, { node_id: node.id }));
+            } else if (text.startsWith('创建事项')) { // 顶层创建
+              const dm = text.match(/，截止 (\S+)$/);
+              const ren = oldEvents.find((e2) => e2.type === 'title'); // 首次改名事件的 from 即创建时标题
+              const title0 = ren ? unesc(String(ren.text).match(/「(.+?)」→/)?.[1] ?? node.title) : node.title;
+              out.push(mk(ev, 'node.created', 'user', { title: title0, ...(dm ? { due_at: dm[1] } : {}) },
+                { node_id: node.id, parent_id: null }));
+            } else { // v1 迁移合成的「分项（自旧版迁移）」等
+              out.push(mk(ev, 'node.created', 'user', { title: node.title }, { node_id: node.id, parent_id: node.parentId || null }));
+            }
+            break;
+          }
+          case 'title': {
+            const m = text.match(/^修改标题：「([\s\S]*)」→「([\s\S]*)」$/);
+            out.push(mk(ev, 'node.renamed', 'user',
+              m ? { from: unesc(m[1]), to: unesc(m[2]) } : { from: null, to: node.title }, { node_id: node.id }));
+            break;
+          }
+          case 'due': {
+            const sm = text.match(/^设置截止日期：(.+)$/), cm = text.match(/^清除截止日期（原 (.+)）$/);
+            out.push(mk(ev, 'due.changed', 'user',
+              sm ? { from: null, to: sm[1] } : cm ? { from: cm[1], to: null } : { from: node.dueDate || null, to: null },
+              { node_id: node.id }));
+            break;
+          }
+          case 'priority': {
+            const m = text.match(/^优先级：(.+) → (.+)$/);
+            out.push(mk(ev, 'attr.echo', 'system', { field: 'priority', from: m ? m[1] : null, to: m ? m[2] : null }, { node_id: node.id }));
+            break;
+          }
+          case 'highlight-on':
+          case 'highlight-off':
+            out.push(mk(ev, 'attr.echo', 'system', { field: 'highlight', from: ev.type === 'highlight-on' ? false : true, to: ev.type === 'highlight-on' ? true : false }, { node_id: node.id }));
+            break;
+          case 'complete':
+          case 'subtask-done': {
+            const from = sim != null ? sim : (hasNoteBefore(ev.ts) ? 'doing' : 'todo');
+            sim = 'done';
+            out.push(mk(ev, 'status.changed', 'user', { from, to: 'done', trigger: 'manual' }, { node_id: node.id }));
+            break;
+          }
+          case 'reopen': {
+            const from = sim != null ? sim : (hasNoteBefore(ev.ts) ? 'doing' : 'todo');
+            sim = 'doing';
+            out.push(mk(ev, 'status.changed', 'user', { from, to: 'doing', trigger: 'manual' }, { node_id: node.id }));
+            break;
+          }
+          case 'abort': {
+            const undo = text.includes('恢复'); // 老版本撤销放弃可能仍记 abort 类型
+            const from = sim != null ? sim : (hasNoteBefore(ev.ts) ? 'doing' : 'todo');
+            sim = undo ? 'doing' : 'dropped';
+            out.push(mk(ev, 'status.changed', 'user', { from, to: sim, trigger: 'manual' }, { node_id: node.id }));
+            break;
+          }
+          case 'archive':
+            out.push(mk(ev, 'archived.changed', 'user', { to: true, with_descendants: text.includes('含分项') }, { node_id: node.id }));
+            break;
+          case 'restore':
+            out.push(mk(ev, 'archived.changed', 'user', { to: false }, { node_id: node.id }));
+            break;
+          case 'attachment':
+            if (ev.file && ev.file.storedName) {
+              out.push(mk(ev, 'attachment.added', 'user',
+                { name: ev.file.name, stored_name: ev.file.storedName, mime: ev.file.mime || '', size: ev.file.size || 0 },
+                { node_id: node.id }));
+            } else warnings.push(`附件事件缺文件元数据（${node.title} · ${text}）`);
+            break;
+          case 'update': // 旧版「更新了备注（旧版记录）」占位
+            out.push(mk(ev, 'attr.echo', 'system', { field: 'legacy_update', from: null, to: text }, { node_id: node.id }));
+            break;
+          case 'today':
+          case 'move':
+          case 'tag':
+            break; // 视图操作/标签：不迁移（§5）
+          default:
+            warnings.push(`未映射的旧事件类型：${ev.type}（${node.title}）`);
+        }
+      }
+
+      /* 2) subtask-add 与子节点 created 回声配对 → 子节点 node.created。
+         同一毫秒可能有多对（createChild 同步连发两条），先按时间（±2ms）、耗尽后按标题，且每个子节点至多配对一次 */
+      const usedChildren = new Set();
+      for (const sp of subPairs) {
+        const kids = node.children || [];
+        const child = kids.find((c) => !usedChildren.has(c.id) && (() => {
+          const ce = (c.events || []).find((e2) => e2.type === 'created' && String(e2.text).startsWith('创建为'));
+          return ce && Math.abs(ce.ts - sp.ts) <= 2;
+        })()) || kids.find((c) => !usedChildren.has(c.id) && c.title === sp.title); // 兜底：按标题
+        if (child) usedChildren.add(child.id);
+        const childId = child ? child.id : 'ghost_' + uid();
+        out.push(mk(sp.ev, 'node.created', 'user', { title: sp.title, ...(child ? {} : { parent_title: node.title }) },
+          { node_id: childId, parent_id: node.id }));
+        if (!child) warnings.push(`「添加分项：${sp.title}」未找到对应子节点（${node.title}）`);
+      }
+
+      /* 3) 节点字段迁移：终态回填优先级 = 状态事件仿真 > completed/aborted 布尔 > 有无备注 */
+      let status, source;
+      if (sim != null) { status = sim; source = 'user'; }               // 事件流证明的现势状态
+      else if (node.completed) { status = 'done'; source = 'backfill'; }  // 布尔为既有事实：backfill 但不提示确认
+      else if (node.aborted) { status = 'dropped'; source = 'backfill'; }
+      else if (hasAnyNote) { status = 'doing'; source = 'backfill'; }     // 推断：UI 可提示“请确认”（M1 仅落字段）
+      else { status = 'todo'; source = 'backfill'; }
+
+      const wasArchived = node.status === 'archived';
+      node.status = status;
+      node.status_source = source;
+      node.archived = !!wasArchived;
+      node.waiting_on = null;
+      node.due_at = node.dueDate || null;
+      delete node.dueDate;
+      delete node.completed;
+      delete node.aborted;
+      if (status === 'done' && !node.completedAt) {
+        const ce = oldEvents.filter((e2) => ['complete', 'subtask-done'].includes(e2.type)).pop();
+        node.completedAt = ce ? ce.ts : (node.updatedAt || node.createdAt || null);
+      }
+      if (status === 'dropped' && !node.abortedAt) {
+        const ae = oldEvents.filter((e2) => e2.type === 'abort' && !String(e2.text).includes('恢复')).pop();
+        node.abortedAt = ae ? ae.ts : (node.updatedAt || node.createdAt || null);
+      }
+      /* 终态时间戳与事件仿真对齐：事件流证明已恢复（sim=doing/todo）则清掉旧时间戳；
+         无状态事件（sim=null，布尔回填）沿用原 completedAt/abortedAt 既有事实 */
+      if (sim === 'doing' || sim === 'todo') { node.completedAt = null; node.abortedAt = null; }
+      if (sim === 'done') node.abortedAt = null;
+      if (sim === 'dropped') node.completedAt = null;
+      if (!node.note) node.note = '';
+      // 旧版备注字段兜底（极老数据未跑过 migrateLegacyNotes）：直接折算为一条 note.added
+      if (node.note) {
+        out.push({ id: uid(), type: 'note.added', origin: 'user', occurred_at: isoFromMs(node.updatedAt || node.createdAt || Date.now()), recorded_at: isoFromMs(node.updatedAt || node.createdAt || Date.now()), node_id: node.id, parent_id: node.parentId || null, payload: { text: node.note } });
+        node.note = '';
+      }
+    }
+
+    out.sort((a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at)); // V8 sort 稳定，同刻事件保持树序
+    data.eventLog = out;
+    data.v = 3;
+    return { data, warnings };
+  }
+
+  /* ================= R6 读时聚合 ================= */
+
+  /* 节点索引：id → { node, parent, level, pathTitles, rootId } */
+  function buildIndex(roots) {
+    const idx = new Map();
+    (function walk(list, parent, level, path, rootId) {
+      for (const n of list || []) {
+        const p = path.concat(n.title);
+        idx.set(n.id, { node: n, parent, level, pathTitles: p, rootId: rootId || n.id });
+        walk(n.children || [], n, level + 1, p, rootId || n.id);
+      }
+    })(roots, null, 1, [], null);
+    return idx;
+  }
+
+  /* 末态折叠（N3）：全量历史 status.changed 折叠至 dayEnd；
+     无当日及此前事件时：此后首个事件的 from 即当时状态；完全无事件 → 节点字段（迁移回填/实时写入） */
+  function foldStatus(eventLog, node, dayEnd) {
+    const sc = eventLog
+      .filter((e) => e.type === 'status.changed' && e.node_id === node.id)
+      .sort((a, b) => tsOf(a) - tsOf(b));
+    const upto = sc.filter((e) => tsOf(e) <= dayEnd);
+    if (upto.length) {
+      const last = upto[upto.length - 1];
+      return { status: last.payload.to, waiting_on: last.payload.to === 'waiting' ? (last.payload.waiting_on || null) : null };
+    }
+    if (sc.length) {
+      const first = sc[0];
+      return { status: first.payload.from, waiting_on: first.payload.from === 'waiting' ? (first.payload.waiting_on || null) : null };
+    }
+    return { status: node.status, waiting_on: node.waiting_on || null };
+  }
+
+  /* 非叶节点派生状态（spec 2.2，仅用于快照/统计/聚合展示，不改三视图行渲染）：
+     全终态且有 done ⇒ done；全 dropped ⇒ dropped；否则 doing > waiting > todo */
+  function deriveStatus(children) {
+    if (!children.length) return null;
+    if (children.every(isTerminal)) return children.includes('done') ? 'done' : 'dropped';
+    if (children.includes('doing')) return 'doing';
+    if (children.includes('waiting')) return 'waiting';
+    return 'todo';
+  }
+
+  const evVisibleUser = (e) => e.origin === 'user' && !e.hidden; // 回声（system/auto）与手动隐藏默认不可见
+
+  function dayUserEvents(eventLog, day) {
+    return eventLog.filter((e) => evVisibleUser(e) && dayOf(e.occurred_at) === day);
+  }
+
+  /* ---------- 语义统计（R6）：各计数与事件对拍 ---------- */
+  function buildDayStats(eventLog, roots, day) {
+    const end = dayEndMs(day);
+    const evs = dayUserEvents(eventLog, day);
+    const idx = buildIndex(roots);
+    /* 与快照同口径：截至当日末已删除的节点不进快照，其残留备注/状态也不计入语义统计 */
+    const deletedIds = new Set(eventLog
+      .filter((e) => e.type === 'node.deleted' && tsOf(e) <= end)
+      .map((e) => e.node_id));
+    const cntEvs = evs.filter((e) => !deletedIds.has(e.node_id) && e.type !== 'node.deleted');
+    const newProjects = cntEvs.filter((e) => e.type === 'node.created' && !e.parent_id).length;
+    const advancedIds = new Set(cntEvs
+      .filter((e) => e.type === 'note.added' || e.type === 'attachment.added' || e.type === 'status.changed')
+      .map((e) => e.node_id));
+    const notes = cntEvs.filter((e) => e.type === 'note.added').length;
+    /* 完成：当日标记为 done 且折叠至当日末态仍为 done 的节点（完成后又恢复的按末态 doing 计，与快照 status 一致） */
+    const doneIds = new Set();
+    for (const id of new Set(cntEvs.filter((e) => e.type === 'status.changed' && e.payload.to === 'done').map((e) => e.node_id))) {
+      const ent = idx.get(id);
+      if (foldStatus(eventLog, ent ? ent.node : { id }, end).status === 'done') doneIds.add(id);
+    }
+    /* 等待外部：当日有动态且末态（折叠至当日结束）为 waiting 的节点 */
+    const waitingIds = new Set();
+    for (const id of new Set(cntEvs.map((e) => e.node_id))) {
+      const ent = idx.get(id);
+      if (foldStatus(eventLog, ent ? ent.node : { id }, end).status === 'waiting') waitingIds.add(id);
+    }
+    const times = evs.map(tsOf).sort((a, b) => a - b);
+    return {
+      newProjects, advanced: advancedIds.size, notes, waiting: waitingIds.size, done: doneIds.size,
+      total: evs.length,
+      coverage: times.length ? { first: hhmmOf(isoFromMs(times[0])), last: hhmmOf(isoFromMs(times[times.length - 1])) } : null,
+    };
+  }
+  const statsLine = (s) => `新立项 ${s.newProjects} · 推进 ${s.advanced} 项 · 进展备注 ${s.notes} · 等待外部 ${s.waiting} · 完成 ${s.done}`;
+
+  /* ---------- 当日快照（§4：总结唯一输入）---------- */
+  function buildSnapshot(data, day) {
+    const eventLog = data.eventLog || [];
+    const end = dayEndMs(day);
+    const idx = buildIndex(data.roots);
+    const dayEvents = dayUserEvents(eventLog, day);
+    const evsByNode = new Map();
+    for (const e of dayEvents) {
+      if (!evsByNode.has(e.node_id)) evsByNode.set(e.node_id, []);
+      evsByNode.get(e.node_id).push(e);
+    }
+    /* 删除以删除为界：node.deleted 当日及之前发生的节点不再进入快照 */
+    const deletedIds = new Set(eventLog
+      .filter((e) => e.type === 'node.deleted' && tsOf(e) <= end)
+      .map((e) => e.node_id));
+
+    /* 立项合并（仅展示层）：顶层 node.created 后窗口内的直接子级创建 → planned_subitems */
+    const plannedOf = new Map(); // parent id → [子 node.created 事件]
+    for (const e of dayEvents) {
+      if (e.type !== 'node.created' || !e.parent_id) continue;
+      const parentCreates = dayEvents.filter((e2) => e2.type === 'node.created' && e2.node_id === e.parent_id && !e2.parent_id);
+      const pc = parentCreates.find((e2) => { const dt = tsOf(e) - tsOf(e2); return dt >= 0 && dt <= CONFIG.PROJECT_WINDOW_MS; });
+      if (pc) {
+        if (!plannedOf.has(pc.node_id)) plannedOf.set(pc.node_id, []);
+        plannedOf.get(pc.node_id).push(e);
+      }
+    }
+    /* 被并入 planned 且当日无其他动态的子级：不再单列为 subitems（§4 形态） */
+    const plannedHidden = new Set();
+    for (const list of plannedOf.values()) {
+      for (const c of list) {
+        if (!dayEvents.some((e) => e.node_id === c.node_id && e.id !== c.id)) plannedHidden.add(c.node_id);
+      }
+    }
+
+    const createdToday = (id) => dayEvents.some((e) => e.type === 'node.created' && e.node_id === id);
+
+    /* 递归构建快照节点；hasDay = 自身或后代当日有可见 user 事件 */
+    function buildNode(id) {
+      const ent = idx.get(id);
+      if (!ent) return null;
+      const n = ent.node;
+      const own = (evsByNode.get(id) || []).filter((e) => e.type !== 'node.deleted');
+      const folded = foldStatus(eventLog, n, end);
+      const item = { title: n.title, status: folded.status, refs: [] };
+      if (folded.status === 'waiting' && folded.waiting_on) item.waiting_on = folded.waiting_on;
+      if (n.due_at) item.due_at = n.due_at;
+      if (createdToday(id)) item.created_today = true;
+      const noteEvs = own.filter((e) => e.type === 'note.added').sort((a, b) => tsOf(a) - tsOf(b));
+      if (noteEvs.length) item.notes = noteEvs.map((e) => ({ t: hhmmOf(e.occurred_at), text: e.payload.text || '' }));
+      const attEvs = own.filter((e) => e.type === 'attachment.added' && !e.payload.gone).sort((a, b) => tsOf(a) - tsOf(b));
+      if (attEvs.length) item.files = attEvs.map((e) => ({ t: hhmmOf(e.occurred_at), name: e.payload.name || '附件' }));
+      const planned = (plannedOf.get(id) || []).sort((a, b) => tsOf(a) - tsOf(b));
+      if (planned.length) item.planned_subitems = planned.map((e) => e.payload.title);
+      const kids = [];
+      for (const c of n.children || []) {
+        if (deletedIds.has(c.id) || plannedHidden.has(c.id)) continue;
+        const ci = buildNode(c.id);
+        if (ci) kids.push(ci);
+      }
+      /* 快照树与节点树同构：主项 → subitems 两级为主，第三层在 subitems 内嵌 children */
+      if (kids.length) item[ent.level === 1 ? 'subitems' : 'children'] = kids;
+      return item;
+    }
+
+    function subtreeHasDay(n) {
+      if (!deletedIds.has(n.id) && (evsByNode.get(n.id) || []).some((e) => e.type !== 'node.deleted')) return true;
+      return (n.children || []).some(subtreeHasDay);
+    }
+
+    const items = [];
+    for (const r of data.roots || []) {
+      if (!subtreeHasDay(r)) continue;
+      const it = buildNode(r.id);
+      if (it) items.push(it);
+    }
+
+    /* 非叶节点派生状态（自底向上，仅快照/聚合展示；不改三视图行渲染） */
+    items.forEach(function deriveItem(item) {
+      const kids = item.subitems || item.children || [];
+      kids.forEach(deriveItem);
+      if (kids.length) {
+        const d = deriveStatus(kids.map((k) => k.status).filter(Boolean));
+        if (d) item.status = d;
+      }
+    });
+
+    const times = dayEvents.map(tsOf).sort((a, b) => a - b);
+    return {
+      date: day,
+      coverage: times.length ? { first: hhmmOf(isoFromMs(times[0])), last: hhmmOf(isoFromMs(times[times.length - 1])) } : null,
+      items,
+    };
+  }
+
+  /* 超长快照按粒度裁减到预算内：优先从备注最多的节点尾部减备注，再从末尾减顶层事项；
+     始终保持合法 JSON（绝不 slice 字符串、绝不截断提示词指令），并写入 truncated 标记供模型知情 */
+  function fitSnapshotJson(snap, promptOf, maxChars) {
+    const s = JSON.parse(JSON.stringify(snap));
+    const dump = () => JSON.stringify(s); // 紧凑 JSON 更省 token
+    const fits = () => promptOf(dump()).length <= maxChars;
+    if (fits()) return dump();
+    const allItems = [];
+    (function collect(list) { for (const it of list || []) { allItems.push(it); collect(it.subitems || it.children); } })(s.items);
+    let guard = 50000;
+    while (!fits() && guard-- > 0) {
+      const over = promptOf(dump()).length - maxChars;
+      const withNotes = allItems.filter((it) => it.notes && it.notes.length).sort((a, b) => b.notes.length - a.notes.length);
+      if (withNotes.length) {
+        const it = withNotes[0];
+        // 超出越多每次批量删得越多，避免大快照逐条 O(N²) 序列化
+        const batch = over > 2000 ? Math.min(it.notes.length, Math.max(1, Math.ceil(over / 300))) : 1;
+        it.notes.splice(Math.max(0, it.notes.length - batch), batch);
+        it.notes_truncated = true;
+        if (!it.notes.length) delete it.notes;
+      } else if (s.items.length > 1) {
+        s.items.pop();
+        s.items_truncated = true;
+      } else break;
+    }
+    return dump();
+  }
+
+  /* ---------- 动态视图语义单元（立项合并展示，事件仍逐条落库 N4）---------- */
+  function digestUnits(data, day) {
+    const idx = buildIndex(data.roots);
+    const evs = dayUserEvents(data.eventLog || [], day).slice().sort((a, b) => tsOf(a) - tsOf(b));
+    /* 立项合并：与快照同一口径 */
+    const consumed = new Set();
+    const plannedByParent = new Map();
+    for (const e of evs) {
+      if (e.type !== 'node.created' || !e.parent_id) continue;
+      const dt = (e2) => tsOf(e) - tsOf(e2);
+      const pc = evs.find((e2) => e2.type === 'node.created' && e2.node_id === e.parent_id && !e2.parent_id
+        && dt(e2) >= 0 && dt(e2) <= CONFIG.PROJECT_WINDOW_MS);
+      if (pc) {
+        if (!plannedByParent.has(pc.node_id)) plannedByParent.set(pc.node_id, []);
+        plannedByParent.get(pc.node_id).push(e);
+        consumed.add(e.id);
+      }
+    }
+    /* 已删除节点的历史信息（标题/父链）：供已删节点残留的事件（如子项备注）找到原节点标题并归入正确列 */
+    const histInfo = new Map(); // node_id -> { title, parent_id }
+    const deletedIds = new Set();
+    for (const e of data.eventLog || []) {
+      if (!e.node_id) continue;
+      if (e.type === 'node.created' && !histInfo.has(e.node_id)) {
+        histInfo.set(e.node_id, { title: e.payload.title || '', parent_id: e.parent_id || null });
+      } else if (e.type === 'node.renamed' && histInfo.has(e.node_id) && e.payload.to) {
+        histInfo.get(e.node_id).title = e.payload.to;
+      } else if (e.type === 'node.deleted') {
+        deletedIds.add(e.node_id);
+        const h = histInfo.get(e.node_id);
+        if (h) {
+          if (!h.parent_id) h.parent_id = e.parent_id || null;
+          if (e.payload.title) h.title = e.payload.title;
+        } else histInfo.set(e.node_id, { title: e.payload.title || '', parent_id: e.parent_id || null });
+      }
+    }
+    /* 沿历史父链向上找：优先找仍在树上的最近祖先（归该祖先列）；整棵主项已删则归最顶层被删主根的 ghost 列 */
+    function locateGhost(parentId) {
+      const seen = new Set();
+      let pid = parentId, topDelId = null, topDelTitle = '';
+      while (pid && !seen.has(pid)) {
+        seen.add(pid);
+        const le = idx.get(pid);
+        if (le) return { liveEnt: le };
+        const h = histInfo.get(pid);
+        if (deletedIds.has(pid)) {
+          topDelId = pid;
+          if (h && h.title) topDelTitle = h.title;
+        }
+        if (!h || !h.parent_id) break;
+        pid = h.parent_id;
+      }
+      return { topDelId, topDelTitle };
+    }
+
+    const units = [];
+    for (const e of evs) {
+      if (consumed.has(e.id)) continue;
+      const ent = idx.get(e.node_id);
+      let nodeTitle, path, rootId, alive = true;
+      if (e.type === 'node.deleted') {
+        nodeTitle = e.payload.title || '(已删除)';
+        const pEnt = e.parent_id ? idx.get(e.parent_id) : null;
+        path = pEnt ? pEnt.pathTitles : [];
+        rootId = pEnt ? pEnt.rootId : 'ghost:' + e.node_id;
+        alive = false;
+      } else if (ent) {
+        nodeTitle = ent.node.title;
+        path = ent.pathTitles.slice(0, -1);
+        rootId = ent.rootId;
+      } else {
+        // 节点已不在树上：标题取历史标题（不能把整段备注正文当节点标题），按历史父链归入现存祖先列或同一个已删主根列
+        const h = histInfo.get(e.node_id);
+        nodeTitle = (h && h.title) || '(已删除节点)';
+        const loc = locateGhost(e.parent_id);
+        alive = false;
+        if (loc.liveEnt) {
+          rootId = loc.liveEnt.rootId;
+          path = loc.liveEnt.pathTitles;
+        } else {
+          rootId = loc.topDelId ? 'ghost:' + loc.topDelId : 'ghost:' + (e.parent_id || e.node_id);
+          path = loc.topDelTitle ? [loc.topDelTitle] : [];
+        }
+      }
+      const unit = {
+        id: e.id, ev: e, cat: evCatOf(e), ts: tsOf(e), time: hhmmOf(e.occurred_at),
+        nodeId: e.node_id, nodeTitle, path, rootId, alive,
+        kind: e.type === 'note.added' ? 'note' : e.type === 'attachment.added' ? 'file' : 'text',
+      };
+      if (e.type === 'node.created' && !e.parent_id && plannedByParent.has(e.node_id)) {
+        unit.planned = plannedByParent.get(e.node_id).map((c) => c.payload.title);
+      }
+      unit.searchHay = [nodeTitle, path.join(' '), e.payload.text || '', (unit.planned || []).join(' ')].join(' ').toLowerCase();
+      units.push(unit);
+    }
+    return units;
+  }
+
+  return {
+    CONFIG, STATUSES, isTerminal,
+    pad2, dayStrOf, dayOf, tsOf, isoFromMs, isoNow: () => isoFromMs(Date.now()), hhmmOf, dayEndMs, unesc, uid,
+    evCatOf, evLabel, migrateData, buildIndex, foldStatus, deriveStatus,
+    dayUserEvents, buildDayStats, statsLine, buildSnapshot, fitSnapshotJson, digestUnits,
+  };
+})();
+
+if (typeof module !== 'undefined' && module.exports) module.exports = Core;

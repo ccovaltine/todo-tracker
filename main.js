@@ -6,6 +6,8 @@ const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 
 const DATA_FILE = () => path.join(app.getPath('userData'), 'data.json');
+// 每月全量备份目录：userData\backups\YYYY-MM（只写备份目录，绝不对真实数据目录做任何删除）
+const BACKUP_DIR = () => path.join(app.getPath('userData'), 'backups');
 // 模型 API 手动配置：独立 settings.json，与 Claude Code 的 ~/.claude/settings.json 同构（env.* 命名）
 const SETTINGS_FILE = () => path.join(app.getPath('userData'), 'settings.json');
 const ATTACH_DIR = () => path.join(app.getPath('userData'), 'attachments');
@@ -30,13 +32,25 @@ function loadWinState() {
 // 注意 Electron 可能在 main.js 执行前就创建好新目录（缓存等），因此以 data.json 是否存在为准
 (function migrateOldDir() {
   try {
+    // 显式指定 --user-data-dir（测试/沙盒/多配置）时不做旧目录迁移
+    if (process.argv.some((a) => String(a).startsWith('--user-data-dir'))) return;
     const oldDir = path.join(app.getPath('appData'), '事项追踪');
     const newDir = app.getPath('userData');
+    const marker = path.join(newDir, '.legacy-dir-migrated'); // 迁移标记：用户手动删 data.json 重置时也不“复活”旧数据
     const oldData = path.join(oldDir, 'data.json');
     const newData = path.join(newDir, 'data.json');
-    if (fs.existsSync(oldData) && !fs.existsSync(newData)) {
-      fs.cpSync(oldDir, newDir, { recursive: true });
+    if (fs.existsSync(marker) || fs.existsSync(newData) || !fs.existsSync(oldData)) return;
+    fs.mkdirSync(newDir, { recursive: true });
+    // 只拷用户数据（不含 Cache/GPUCache/Local Storage 等浏览器缓存文件）
+    for (const f of ['data.json', 'settings.json', 'window-state.json']) {
+      const s = path.join(oldDir, f);
+      if (fs.existsSync(s)) fs.copyFileSync(s, path.join(newDir, f));
     }
+    for (const sub of ['attachments', 'summaries']) {
+      const s = path.join(oldDir, sub), d = path.join(newDir, sub);
+      if (fs.existsSync(s)) fs.cpSync(s, d, { recursive: true });
+    }
+    fs.writeFileSync(marker, new Date().toISOString(), 'utf-8');
   } catch (e) { /* 迁移失败则按全新数据启动 */ }
 })();
 
@@ -54,6 +68,222 @@ function saveData(data) {
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
   fs.renameSync(tmp, file); // 原子写入，避免写一半损坏
+}
+
+/* ================= 每月全量备份（含 attachments / summaries / settings） ================= */
+// 规则：每个月自动完整备份一次到 backups\YYYY-MM；月内手动备份覆盖刷新该月文件夹；历史月份永不自动删除。
+// 安全约束：
+// 1) 对线上目录（data.json / attachments / summaries）只读不写，全部用 fs.copyFileSync 独立物理复制（不用硬链接）；
+// 2) 所有新文件先写进 backups\ 下的隐藏暂存子目录，校验通过后再原子改名落位，绝不留下半截备份；
+// 3) rmSync 只允许作用于 backups\ 正下方、且名字严格匹配“本次暂存目录”正则的条目，绝不删任何正式备份目录。
+function monthLocalStr(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+const BACKUP_MONTH_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/;
+const BACKUP_PRE_RE = /^pre-restore-\d{4}-\d{2}-\d{2}-\d{6}$/;
+const BACKUP_ID_RE = /^(\d{4}-(?:0[1-9]|1[0-2])|pre-restore-\d{4}-\d{2}-\d{2}-\d{6})$/;
+// 只允许删除 backups\ 正下方、点号开头的隐藏暂存目录（.building-* / .old-*），永不匹配任何正式备份文件夹
+const BACKUP_TMP_RE = /^\.(?:building|old)-[0-9a-zA-Z-]+$/;
+
+function safeRemoveBackupEntry(name) {
+  if (!BACKUP_TMP_RE.test(name)) return false;
+  const root = path.resolve(BACKUP_DIR());
+  const full = path.resolve(root, name);
+  if (path.dirname(full) !== root || path.basename(full) !== name) return false; // 双重确认未越出 backups 根目录
+  try { fs.rmSync(full, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 }); return true; } catch (e) { return false; }
+}
+
+function copySubdirReadOnly(srcDir, dstDir, stats) {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (ent.isDirectory()) {
+      copySubdirReadOnly(path.join(srcDir, ent.name), path.join(dstDir, ent.name), stats);
+    } else if (ent.isFile()) {
+      const s = path.join(srcDir, ent.name), d = path.join(dstDir, ent.name);
+      fs.copyFileSync(s, d); // 独立物理复制，不与源文件共享 inode
+      stats.bytes += fs.statSync(s).size;
+      stats.copied++;
+    }
+  }
+}
+
+function readDirFileCount(dir) {
+  if (!fs.existsSync(dir)) return 0;
+  let n = 0;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isDirectory()) n += readDirFileCount(path.join(dir, ent.name));
+    else if (ent.isFile()) n++;
+  }
+  return n;
+}
+
+function readBackupInfo(name) {
+  try { return JSON.parse(fs.readFileSync(path.join(BACKUP_DIR(), name, 'backup-info.json'), 'utf-8')); }
+  catch (e) { return null; }
+}
+
+function localStampCompact(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+let _backupRunning = false;
+// 把当前线上数据完整复制为独立快照并落位到 backups\<folderName>（folderName 须为合法月度或 pre-restore 名称）
+function writeFullSnapshotSync(folderName) {
+  const root = BACKUP_DIR();
+  const stamp = Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+  const tmpName = `.building-${folderName}-${stamp}`;
+  const oldName = `.old-${folderName}-${stamp}`;
+  const tmpDir = path.join(root, tmpName);
+  const finalDir = path.join(root, folderName);
+  fs.mkdirSync(root, { recursive: true });
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    // 1) 独立物理复制全部数据
+    const stats = { bytes: 0, copied: 0 };
+    const dataSize = fs.statSync(DATA_FILE()).size;
+    fs.copyFileSync(DATA_FILE(), path.join(tmpDir, 'data.json'));
+    for (const f of ['settings.json', 'window-state.json']) {
+      const s = path.join(app.getPath('userData'), f);
+      if (fs.existsSync(s)) { fs.copyFileSync(s, path.join(tmpDir, f)); stats.bytes += fs.statSync(s).size; }
+    }
+    copySubdirReadOnly(path.join(app.getPath('userData'), 'attachments'), path.join(tmpDir, 'attachments'), stats);
+    copySubdirReadOnly(path.join(app.getPath('userData'), 'summaries'), path.join(tmpDir, 'summaries'), stats);
+
+    // 2) 完整性校验：data.json 必须是合法 JSON，附件文件数必须与源目录完全一致
+    const srcRaw = fs.readFileSync(DATA_FILE(), 'utf-8'); // 若复制期间又有新保存，重取最新原子文件
+    JSON.parse(srcRaw);
+    fs.writeFileSync(path.join(tmpDir, 'data.json'), srcRaw, 'utf-8');
+    const srcAttCount = readDirFileCount(path.join(app.getPath('userData'), 'attachments'));
+    const bakAttCount = readDirFileCount(path.join(tmpDir, 'attachments'));
+    if (srcAttCount !== bakAttCount) throw new Error(`附件数量校验不一致（源 ${srcAttCount} / 备份 ${bakAttCount}）`);
+
+    const info = { id: folderName, month: BACKUP_MONTH_RE.test(folderName) ? folderName : undefined, kind: BACKUP_MONTH_RE.test(folderName) ? 'month' : 'pre-restore', at: new Date().toISOString(), dataBytes: Buffer.byteLength(srcRaw), totalBytes: stats.bytes + Buffer.byteLength(srcRaw), attachmentCount: bakAttCount };
+    fs.writeFileSync(path.join(tmpDir, 'backup-info.json'), JSON.stringify(info, null, 2), 'utf-8');
+
+    // 3) 落位：若目标已存在，先改名为 .old-* 暂存，再把新目录改名为正式目录，最后才清理 .old-*
+    let hadOld = false;
+    if (fs.existsSync(finalDir)) { fs.renameSync(finalDir, path.join(root, oldName)); hadOld = true; }
+    try {
+      fs.renameSync(tmpDir, finalDir);
+    } catch (e) {
+      if (hadOld && !fs.existsSync(finalDir)) { try { fs.renameSync(path.join(root, oldName), finalDir); } catch (_) {} }
+      throw e;
+    }
+    if (hadOld) safeRemoveBackupEntry(oldName);
+    return info;
+  } catch (e) {
+    safeRemoveBackupEntry(tmpName); // 只清理本次创建的隐藏暂存目录
+    throw e;
+  }
+}
+
+async function runFullBackup(month = monthLocalStr()) {
+  if (!BACKUP_MONTH_RE.test(month)) return { ok: false, error: '非法月份' };
+  if (_backupRunning) return { ok: false, busy: true, error: '已有备份任务正在进行中' };
+  if (!fs.existsSync(DATA_FILE())) return { ok: false, error: 'data.json 尚不存在，暂无可备份数据' };
+  _backupRunning = true;
+  try {
+    const info = writeFullSnapshotSync(month);
+    // 不删除任何历史备份；仅顺带清理上次意外退出遗留的隐藏暂存目录
+    for (const e of fs.readdirSync(BACKUP_DIR(), { withFileTypes: true })) {
+      if (e.isDirectory() && BACKUP_TMP_RE.test(e.name)) safeRemoveBackupEntry(e.name);
+    }
+    return { ok: true, dir: path.join(BACKUP_DIR(), month), info };
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  } finally {
+    _backupRunning = false;
+  }
+}
+
+function listBackupArchives() {
+  const root = BACKUP_DIR();
+  const curMonth = monthLocalStr();
+  let out = [];
+  try {
+    for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!e.isDirectory() || !BACKUP_ID_RE.test(e.name)) continue;
+      const info = readBackupInfo(e.name);
+      if (!info || !fs.existsSync(path.join(root, e.name, 'data.json'))) continue;
+      out.push({
+        id: e.name,
+        kind: BACKUP_MONTH_RE.test(e.name) ? 'month' : 'pre-restore',
+        at: info.at || '',
+        attachmentCount: info.attachmentCount != null ? info.attachmentCount : 0,
+        totalBytes: info.totalBytes || info.dataBytes || 0,
+      });
+    }
+  } catch (e) { /* 目录不存在 */ }
+  out.sort((a, b) => String(b.at).localeCompare(String(a.at)) || b.id.localeCompare(a.id));
+  for (const it of out) {
+    if (it.kind === 'month') it.label = it.id === curMonth ? `${it.id}（本月备份）` : `${it.id} 月度备份`;
+    else it.label = `恢复前保险存档 · ${it.id.slice(12, 22)} ${it.id.slice(23, 25)}:${it.id.slice(25, 27)}`;
+  }
+  return out;
+}
+
+// 从指定备份恢复：先为当前线上数据建立「恢复前保险存档」，成功后才覆盖恢复；绝不删除线上多余附件文件
+function restoreFromBackup(id) {
+  id = String(id || '');
+  if (!BACKUP_ID_RE.test(id)) return { ok: false, error: '非法备份标识' };
+  const root = path.resolve(BACKUP_DIR());
+  const srcDir = path.resolve(root, id);
+  if (path.dirname(srcDir) !== root) return { ok: false, error: '路径越界' };
+  if (_backupRunning) return { ok: false, error: '已有备份/恢复任务正在进行中，请稍候' };
+  _backupRunning = true;
+  try {
+    if (!fs.existsSync(path.join(srcDir, 'data.json'))) throw new Error('所选备份中缺少 data.json');
+    const srcDataRaw = fs.readFileSync(path.join(srcDir, 'data.json'), 'utf-8');
+    const parsed = JSON.parse(srcDataRaw);
+    if (!parsed || (!Array.isArray(parsed.roots) && !Array.isArray(parsed.tasks))) throw new Error('备份 data.json 结构不完整，已取消恢复');
+
+    // 1) 恢复前保险存档（若当前有线上数据；存档失败则中止恢复，保护现场）
+    let safetyId = null;
+    if (fs.existsSync(DATA_FILE())) {
+      safetyId = 'pre-restore-' + localStampCompact();
+      let tick = Date.now();
+      while (fs.existsSync(path.join(root, safetyId))) {
+        tick += 1000; // 同一秒内连续恢复时顺延秒位，保证保险存档名唯一且格式合法
+        safetyId = 'pre-restore-' + localStampCompact(new Date(tick));
+      }
+      writeFullSnapshotSync(safetyId); // 抛异常会进入 catch，不会改动线上任何文件
+    }
+
+    // 2) 覆盖恢复 data.json（原子写入）
+    const tmpData = DATA_FILE() + '.restore-tmp';
+    fs.writeFileSync(tmpData, srcDataRaw, 'utf-8');
+    fs.renameSync(tmpData, DATA_FILE());
+
+    // 3) 附件与总结：把备份里的文件独立复制回线上目录（同名覆盖；备份之后新增的线上附件保留在磁盘上，不删，确保零意外丢失）
+    const stats = { bytes: 0, copied: 0 };
+    copySubdirReadOnly(path.join(srcDir, 'attachments'), ATTACH_DIR(), stats);
+    copySubdirReadOnly(path.join(srcDir, 'summaries'), SUM_DIR(), stats);
+    if (fs.existsSync(path.join(srcDir, 'settings.json'))) {
+      const tmpS = SETTINGS_FILE() + '.restore-tmp';
+      fs.copyFileSync(path.join(srcDir, 'settings.json'), tmpS);
+      fs.renameSync(tmpS, SETTINGS_FILE());
+    }
+    return { ok: true, safetyId };
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  } finally {
+    _backupRunning = false;
+  }
+}
+
+function getBackupStatus() {
+  const root = BACKUP_DIR();
+  const month = monthLocalStr();
+  let months = [];
+  try {
+    months = fs.readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && BACKUP_MONTH_RE.test(e.name))
+      .map((e) => e.name).sort().reverse();
+  } catch (e) { /* 尚未建过备份目录 */ }
+  const monthInfo = readBackupInfo(month);
+  return { dir: root, month, monthDone: !!monthInfo, monthInfo, lastMonth: months[0] || null, monthsCount: months.length, backups: listBackupArchives() };
 }
 
 // ---- 附件 ----
@@ -127,7 +357,24 @@ app.on('login', (_wc, _details, authInfo, cb) => {
   cb();
 });
 
-app.whenReady().then(() => {
+// 单实例锁：重复双击快捷方式只唤起已有窗口，避免多开窗口并发写坏 data.json
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    } else {
+      createWindow();
+    }
+  });
+}
+
+if (gotSingleInstanceLock) app.whenReady().then(() => {
   setupProxyFromClaudeEnv();
   protocol.handle('attach', (request) => {
     const storedName = decodeURIComponent(request.url.replace(/^attach:\/\//, ''));
@@ -142,6 +389,16 @@ app.whenReady().then(() => {
 
   ipcMain.handle('data:load', () => loadData());
   ipcMain.handle('data:save', (_e, data) => { saveData(data); return true; });
+  // M1 事件日志迁移前的一次性备份：data.json → data.json.pre-migrate.bak（已存在则跳过，不动原文件）
+  ipcMain.handle('data:backupPreMigrate', () => {
+    try {
+      const src = DATA_FILE(), dst = src + '.pre-migrate.bak';
+      if (fs.existsSync(dst)) return { ok: true, skipped: true };
+      if (!fs.existsSync(src)) return { ok: true, skipped: true };
+      fs.copyFileSync(src, dst);
+      return { ok: true };
+    } catch (e) { return { error: e.message || String(e) }; }
+  });
   ipcMain.handle('file:saveAttachment', (_e, { name, mime, bytes }) => saveAttachment(name, mime, bytes));
   ipcMain.handle('file:openAttachment', (_e, storedName) => {
     shell.openPath(path.join(ATTACH_DIR(), path.basename(String(storedName))));
@@ -151,18 +408,6 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('file:deleteAttachment', (_e, storedName) => {
     try { fs.unlinkSync(path.join(ATTACH_DIR(), path.basename(String(storedName)))); return true; } catch (e) { return false; }
-  });
-  // 孤儿附件清扫：删除目录中未被 keep 名单引用的文件（历史删除未连带的残留）
-  ipcMain.handle('file:sweepAttachments', (_e, keep) => {
-    const keepSet = new Set((keep || []).map(String));
-    let removed = 0;
-    try {
-      for (const f of fs.readdirSync(ATTACH_DIR())) {
-        if (keepSet.has(f)) continue;
-        try { fs.unlinkSync(path.join(ATTACH_DIR(), f)); removed++; } catch (e) { /* 占用等，跳过 */ }
-      }
-    } catch (e) { /* 目录不存在 */ }
-    return removed;
   });
   ipcMain.handle('win:titleBar', (e, { color, symbolColor }) => {
     try {
@@ -218,14 +463,22 @@ app.whenReady().then(() => {
       return { base, key, model: env.ANTHROPIC_MODEL || env.ANTHROPIC_DEFAULT_SONNET_MODEL || '' };
     } catch (e) { return null; }
   };
-  ipcMain.handle('llm:detect', () => {
+  const detectLLMConfig = () => {
     const manual = readEnvCfg(SETTINGS_FILE());
     if (manual) return { ...manual, source: '手动配置' };
     // CC-Switch 切换供应商时会重写 ~/.claude/settings.json 的 env，读它即可始终跟随当前选择
     const det = readEnvCfg(path.join(os.homedir(), '.claude', 'settings.json'));
     if (!det) return null;
     return { ...det, source: fs.existsSync(path.join(os.homedir(), '.cc-switch')) ? 'CC-Switch' : 'Claude Code' };
+  };
+  // 只回非敏感字段给渲染进程（key 不进页面 JS 全局缓存）；Key 由主进程在 llm:summarize 内自行读取
+  ipcMain.handle('llm:detect', () => {
+    const det = detectLLMConfig();
+    if (!det) return null;
+    return { base: det.base, model: det.model, source: det.source, hasKey: !!det.key };
   });
+  // 仅供「模型配置」弹窗预填手动配置文件里的 Key（不回自动检测来源的 Key）
+  ipcMain.handle('llm:getManualConfig', () => readEnvCfg(SETTINGS_FILE()));
   ipcMain.handle('llm:writeConfig', (_e, { base, key, model }) => {
     try {
       const file = SETTINGS_FILE();
@@ -246,12 +499,12 @@ app.whenReady().then(() => {
     } catch (e) { return { error: e.message || String(e) }; }
   });
 
-  // Anthropic 兼容 /v1/messages；key 只在主进程使用，不进渲染进程日志
-  ipcMain.handle('llm:summarize', async (_e, { base, key, model, prompt }) => {
-    const apiKey = String(key || '');
-    if (!apiKey) return { error: '缺少 API Key' };
-    let timer = null;
-    try {
+  // Anthropic 兼容 /v1/messages；base/key/model 全部在主进程按当前配置实时解析，key 不经过渲染进程
+  ipcMain.handle('llm:summarize', async (_e, { prompt }) => {
+    const cfg = detectLLMConfig();
+    if (!cfg || !cfg.key) return { error: '缺少 API Key 配置（请在右上角 ⚙ 中检查模型配置）' };
+    const base = cfg.base, apiKey = cfg.key, model = cfg.model || 'glm-5.3';
+    let timer = null;    try {
       const ctrl = new AbortController();
       timer = setTimeout(() => ctrl.abort(), 180000); // 模型网关可能较慢，给足 3 分钟
       const res = await net.fetch(String(base).replace(/\/+$/, '') + '/v1/messages', {
@@ -280,6 +533,27 @@ app.whenReady().then(() => {
       if (timer) clearTimeout(timer);
     }
   });
+
+  // ---- 每月全量备份：每月自动备一次；月内手动备份覆盖当月；历史月份永久保留 ----
+  ipcMain.handle('backup:status', () => getBackupStatus());
+  ipcMain.handle('backup:now', () => runFullBackup());
+  ipcMain.handle('backup:restore', (_e, id) => restoreFromBackup(id));
+  ipcMain.handle('backup:openFolder', () => {
+    try {
+      fs.mkdirSync(BACKUP_DIR(), { recursive: true });
+      return shell.openPath(BACKUP_DIR()); // 返回空串表示成功
+    } catch (e) { return e.message || String(e); }
+  });
+  const tryMonthlyAutoBackup = async () => {
+    try {
+      const st = getBackupStatus();
+      if (st.monthDone) return;
+      const r = await runFullBackup();
+      console.log('[backup] auto monthly backup:', r.ok ? 'ok -> ' + r.dir : r.error);
+    } catch (e) { console.error('[backup] auto monthly backup failed:', e); }
+  };
+  setTimeout(tryMonthlyAutoBackup, 3000); // 避开启动渲染高峰，后台静默执行
+  setInterval(tryMonthlyAutoBackup, 15 * 60 * 1000); // 检查跨月
 
   createWindow();
   app.on('activate', () => {

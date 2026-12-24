@@ -346,6 +346,8 @@ body { display: flex; flex-direction: column; }
 }
 .tl-order:hover { border-color: var(--accent); color: var(--accent); }
 .tl-order.asc { color: var(--accent); border-color: var(--accent); }
+/* 系统回声审计开关（M1）：开启态高亮 */
+.tl-order.on { color: var(--accent); border-color: var(--accent); background: var(--accent-weak); }
 .tl-chip {
   font-size: 11.5px; border: 1px solid var(--border); border-radius: 20px;
   padding: 3px 9px; color: var(--text-3); background: var(--panel);
@@ -432,6 +434,16 @@ body { display: flex; flex-direction: column; }
 }
 .ev-note-text:hover { border-color: var(--guide-hover); background: var(--panel); }
 .ev-note-text::after { content: "✎"; font-size: 11px; color: var(--text-3); margin-left: 6px; }
+/* ---- M1 动态记录层 ---- */
+/* 动态视图立项合并：顶层创建卡下方一并列出的规划子项（计划，非完成） */
+.ev-planned { font-size: 12px; color: var(--text-3); line-height: 1.55; margin-top: 3px; }
+/* 系统回声 / 自动转移事件（审计开关打开时可见）：弱化显示 */
+.ev.echo .ev-title { color: var(--text-3); font-style: italic; }
+.ev.echo .ev-dot { border-style: dashed; opacity: .75; }
+.ev-echo-mark { font-size: 10px; color: var(--text-3); }
+/* 已删除节点的历史动态（幽灵）：路径名弱化 */
+.ev.ghost .dg-task b { color: var(--text-3); }
+.ev-file.dim, .ev-meta.dim { color: var(--text-3); }
 .ev-edit-bar { display: flex; gap: 6px; margin-top: 8px; }
 .ev-mini {
   border: 1px solid var(--border); border-radius: 6px; padding: 3px 12px;
@@ -752,9 +764,14 @@ body.pin-dragging .pin { transition: none; }
   border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
   font-size: 12px; line-height: 1.6; font-family: inherit;
   background: var(--panel-2); color: var(--text); outline: none;
-  resize: vertical; min-height: 96px; max-height: 240px;
+  resize: vertical; min-height: 76px; max-height: 240px;
 }
 #llm-pop textarea:focus { border-color: var(--accent); }
+.llm-arrow { position: absolute; width: 0; height: 0; border: 6px solid transparent; pointer-events: none; }
+.llm-arrow.bottom { border-top-color: var(--panel); }
+.llm-arrow.top { border-bottom-color: var(--panel); }
+.llm-arrow.left { border-right-color: var(--panel); }
+.llm-arrow.right { border-left-color: var(--panel); }
 /* 总结提示词：两模式编辑器 */
 .sum-pmode { display: inline-flex; margin: 2px 0 8px; }
 .sum-pmode button { font-size: 11.5px; }
@@ -764,7 +781,7 @@ body.pin-dragging .pin { transition: none; }
 .sum-fixed-view {
   font-size: 11px; line-height: 1.65; color: var(--text-3);
   background: var(--bg); border: 1px dashed var(--border); border-radius: 8px;
-  padding: 7px 10px; margin: 0 0 7px; max-height: 150px; overflow-y: auto;
+  padding: 7px 10px; margin: 0 0 7px; max-height: 100px; overflow-y: auto;
   white-space: pre-wrap; word-break: break-word; user-select: text;
 }
 .llm-prompt-bar { display: flex; gap: 6px; margin: 0 0 0; }
@@ -819,12 +836,150 @@ body.pin-dragging .pin { transition: none; }
 ::-webkit-scrollbar-track { background: transparent; }
 
 /* ---------- 主题切换 / 自定义 ---------- */
-#theme-btn {
-  width: 100%; margin-bottom: 10px; padding: 6px 10px; border-radius: 8px;
+#theme-btn, #backup-btn {
+  display: block; width: 100%; margin-bottom: 8px; padding: 6px 10px; border-radius: 8px;
   border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.06);
   color: var(--side-text); font-size: 12.5px; cursor: pointer;
 }
-#theme-btn:hover { background: rgba(255,255,255,.14); }
+#theme-btn:hover, #backup-btn:hover { background: rgba(255,255,255,.14); }
+#backup-btn { margin-bottom: 10px; }
+
+/* 备份与恢复中心弹窗（现代桌面软件风格：分组卡片 / 分段控件 / 列表分隔线 / 底部操作栏） */
+#backup-ov {
+  position: fixed; inset: 0; z-index: 120; display: none;
+  align-items: center; justify-content: center;
+  background: rgba(15, 17, 23, .42);
+  backdrop-filter: blur(2px);
+}
+#backup-ov.show { display: flex; }
+.bk-modal {
+  width: 540px; max-width: calc(100vw - 48px); max-height: calc(100vh - 64px);
+  display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .26); overflow: hidden;
+}
+.bk-head { display: flex; align-items: center; gap: 13px; padding: 22px 24px 6px; }
+.bk-ico {
+  width: 40px; height: 40px; border-radius: 11px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--accent-weak); color: var(--accent);
+}
+.bk-title { font-size: 16.5px; font-weight: 700; color: var(--text); letter-spacing: .2px; }
+.bk-sub { font-size: 12px; color: var(--text-3); margin-top: 3px; }
+.bk-close {
+  margin-left: auto; width: 28px; height: 28px; border-radius: 8px; flex: none;
+  border: none; background: none; color: var(--text-3); cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+}
+.bk-close:hover:not(:disabled) { background: var(--panel-2); color: var(--text); }
+.bk-close:disabled { opacity: .4; cursor: not-allowed; }
+
+.bk-overview {
+  margin: 14px 24px 0; padding: 12px 15px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px;
+  font-size: 12.5px; color: var(--text-2);
+}
+.bk-ov-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 24px; }
+.bk-ov-row + .bk-ov-row { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--border); }
+.bk-ov-label { color: var(--text-3); font-size: 12px; flex: none; }
+.bk-ov-val { color: var(--text); font-size: 12px; font-weight: 500; }
+.bk-status-box { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bk-pill {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+}
+.bk-pill.ok { background: rgba(22, 163, 74, .12); color: #16a34a; }
+.bk-pill.todo { background: rgba(217, 119, 6, .13); color: #d97706; }
+.bk-ov-time { color: var(--text-3); font-size: 11.5px; }
+.bk-path-txt {
+  font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0; flex: 1; text-align: right; font-family: Consolas, monospace;
+}
+.bk-open-btn {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  border: 1px solid var(--border); background: var(--panel); color: var(--accent);
+  border-radius: 6px; padding: 3px 9px; font-size: 11.5px; cursor: pointer;
+}
+.bk-open-btn:hover { border-color: var(--accent); background: var(--accent-weak); }
+
+.bk-tabs {
+  display: flex; gap: 4px; margin: 14px 24px 0; padding: 3px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+}
+.bk-tab {
+  flex: 1; border: none; background: transparent; padding: 6px 0; border-radius: 7px;
+  font-size: 12.5px; color: var(--text-2); cursor: pointer; font-weight: 500; transition: all .15s;
+}
+.bk-tab:hover:not(.on) { color: var(--text); }
+.bk-tab.on { background: var(--panel); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+
+.bk-body { padding: 16px 24px 18px; overflow-y: auto; font-size: 13px; color: var(--text); }
+.bk-sec-h { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.bk-sec-t { font-size: 13.5px; font-weight: 650; color: var(--text); }
+.bk-tag-note { font-size: 11px; color: var(--text-3); }
+.bk-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.bk-chip {
+  font-size: 11.5px; color: var(--text-2); background: var(--panel-2);
+  border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px;
+}
+.bk-desc { font-size: 12.5px; color: var(--text-2); line-height: 1.75; margin: 0 0 12px; }
+.bk-muted { color: var(--text-3); font-size: 12px; line-height: 1.65; }
+.bk-banner {
+  display: flex; gap: 9px; align-items: flex-start;
+  border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.7;
+  margin-bottom: 12px; border: 1px solid transparent;
+}
+.bk-banner svg { flex: none; margin-top: 3px; }
+.bk-banner.warn { background: rgba(245, 158, 11, .09); border-color: rgba(245, 158, 11, .22); color: var(--text-2); }
+.bk-banner.warn svg { color: #d97706; }
+.bk-banner.err { background: var(--danger-bg); border-color: rgba(229, 72, 77, .25); color: var(--danger); }
+.bk-banner.info { background: var(--accent-weak); border-color: transparent; color: var(--text-2); }
+
+.bk-list {
+  border: 1px solid var(--border); border-radius: 11px; overflow: hidden;
+  max-height: 250px; overflow-y: auto; background: var(--panel);
+}
+.bk-item {
+  display: flex; align-items: center; gap: 12px; padding: 11px 13px;
+  transition: background .12s;
+}
+.bk-item + .bk-item { border-top: 1px solid var(--border); }
+.bk-item:hover { background: var(--panel-2); }
+.bk-item-ico {
+  width: 34px; height: 34px; border-radius: 9px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--accent-weak); color: var(--accent);
+}
+.bk-item-ico.shield { background: rgba(22, 163, 74, .1); color: #16a34a; }
+.bk-item-l { min-width: 0; flex: 1; }
+.bk-item-t { font-size: 12.5px; font-weight: 600; color: var(--text); margin-bottom: 3px; }
+.bk-item-meta { font-size: 11px; color: var(--text-3); }
+.bk-item .bk-btn { flex: none; }
+.bk-empty { text-align: center; color: var(--text-3); font-size: 12.5px; padding: 28px 0; }
+
+.bk-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 13px 24px; border-top: 1px solid var(--border); background: var(--panel);
+}
+.bk-foot-hint { font-size: 11.5px; color: var(--text-3); }
+.bk-foot-btns { display: flex; gap: 10px; }
+.bk-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 15px;
+  font-size: 12.5px; cursor: pointer; background: var(--panel); color: var(--text-2);
+  transition: all .14s;
+}
+.bk-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--accent-weak); }
+.bk-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.bk-btn.primary:hover:not(:disabled) { background: var(--accent); color: #fff; filter: brightness(1.06); }
+.bk-btn.sm { padding: 4px 12px; font-size: 12px; }
+.bk-btn:disabled { opacity: .55; cursor: not-allowed; }
+.bk-spin {
+  width: 12px; height: 12px; border-radius: 50%; display: inline-block;
+  border: 2px solid rgba(255,255,255,.35); border-top-color: #fff;
+  animation: bk-rot .7s linear infinite;
+}
+@keyframes bk-rot { to { transform: rotate(360deg); } }
 #theme-pop {
   position: fixed; left: 210px; bottom: 14px; z-index: 60; width: 264px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px;

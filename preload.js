@@ -3,18 +3,25 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('api', {
   loadData: () => ipcRenderer.invoke('data:load'),
   saveData: (data) => ipcRenderer.invoke('data:save', data),
+  // M1 迁移前一次性备份 data.json.pre-migrate.bak（已存在则跳过）
+  backupPreMigrate: () => ipcRenderer.invoke('data:backupPreMigrate'),
+  // 每月全量备份（data.json + attachments + summaries + settings，独立复制存于 userData/backups/YYYY-MM）
+  backupStatus: () => ipcRenderer.invoke('backup:status'),
+  backupNow: () => ipcRenderer.invoke('backup:now'),
+  backupRestore: (id) => ipcRenderer.invoke('backup:restore', id),
+  backupOpenFolder: () => ipcRenderer.invoke('backup:openFolder'),
   // bytes 传 ArrayBuffer，避免序列化开销
   saveAttachment: (name, mime, arrayBuffer) =>
     ipcRenderer.invoke('file:saveAttachment', { name, mime, bytes: arrayBuffer }),
   openAttachment: (storedName) => ipcRenderer.invoke('file:openAttachment', storedName),
   revealAttachment: (storedName) => ipcRenderer.invoke('file:revealAttachment', storedName),
   deleteAttachment: (storedName) => ipcRenderer.invoke('file:deleteAttachment', storedName),
-  sweepAttachments: (keep) => ipcRenderer.invoke('file:sweepAttachments', keep),
   attachURL: (storedName) => 'attach://' + encodeURIComponent(storedName),
-  // LLM 当日总结：配置优先级为手动 settings.json > CC-Switch 自动检测；调用 Anthropic 兼容接口
+  // LLM 当日总结：模型配置由主进程读取（key 不进渲染进程）；手动配置弹窗单独读手动 settings.json
   llmDetect: () => ipcRenderer.invoke('llm:detect'),
+  llmGetManualConfig: () => ipcRenderer.invoke('llm:getManualConfig'),
   llmWriteConfig: (base, key, model) => ipcRenderer.invoke('llm:writeConfig', { base, key, model }),
-  llmSummarize: (o) => ipcRenderer.invoke('llm:summarize', o),
+  llmSummarize: (o) => ipcRenderer.invoke('llm:summarize', { prompt: o && o.prompt }),
   // 当日总结按日期存取（summaries\YYYY-MM-DD.md）
   summaryList: () => ipcRenderer.invoke('summary:list'),
   summaryWrite: (date, text) => ipcRenderer.invoke('summary:write', date, text),

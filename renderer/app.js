@@ -2,7 +2,7 @@
 'use strict';
 
 const App = {
-  state: { v: 2, roots: [] },   // roots: 树形节点数组（每层 children 再嵌套，最深 3 层）
+  state: { v: 3, roots: [], eventLog: [] },   // roots: 树形节点数组（每层 children 再嵌套，最深 3 层）；eventLog: 扁平事件日志（M1）
   index: new Map(),             // id -> {node, parent, level}
   view: 'today',
   selectedId: null,
@@ -54,6 +54,214 @@ function toast(msg) {
   toast._t = setTimeout(() => el.classList.remove('show'), 1800);
 }
 
+/* ---------- 备份与恢复中心（每月独立全量快照，主进程复制到 userData/backups/YYYY-MM） ---------- */
+function fmtBackupTime(iso) {
+  try {
+    const d = new Date(iso), p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  } catch (e) { return ''; }
+}
+async function fetchBackupStatus() {
+  try { return await window.api.backupStatus(); } catch (e) { return null; }
+}
+
+const BK_ICONS = {
+  db: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/></svg>',
+  close: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
+  folder: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  cal: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>',
+  shield: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>',
+  warn: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>',
+};
+
+function closeBackupModal() {
+  if (App._bkBusy) return; // 备份/恢复进行中不允许误关
+  const ov = document.getElementById('backup-ov');
+  if (ov) ov.classList.remove('show');
+}
+
+function renderBackupModal(st) {
+  if (st) App._bkStatus = st;
+  st = App._bkStatus;
+  let ov = document.getElementById('backup-ov');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'backup-ov';
+    ov.innerHTML = '<div class="bk-modal" role="dialog" aria-modal="true"></div>';
+    document.body.appendChild(ov);
+    ov.addEventListener('click', onBackupModalClick);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && ov.classList.contains('show')) closeBackupModal();
+    });
+  }
+  ov.classList.add('show');
+  const box = ov.querySelector('.bk-modal');
+  const tab = App._bkTab || 'backup';
+  const busy = !!App._bkBusy;
+
+  const mInfo = st && st.monthInfo;
+  const infoRows = st ? `
+    <div class="bk-ov-row">
+      <span class="bk-ov-label">本月备份（${esc(st.month)}）</span>
+      <div class="bk-status-box">
+        ${st.monthDone
+          ? `<span class="bk-pill ok">✓ 已备份</span><span class="bk-ov-time">更新于 ${esc(fmtBackupTime(mInfo && mInfo.at))}</span>`
+          : '<span class="bk-pill todo">待备份</span>'}
+      </div>
+    </div>
+    <div class="bk-ov-row">
+      <span class="bk-ov-label">自动备份</span>
+      <span class="bk-ov-val">已开启 · 每月一次 · 历史月份永久保留</span>
+    </div>
+    <div class="bk-ov-row">
+      <span class="bk-ov-label">存储位置</span>
+      <span class="bk-path-txt" title="${esc(st.dir)}">${esc(st.dir)}</span>
+      <button class="bk-open-btn" data-bk-act="open-dir" title="在资源管理器中打开">${BK_ICONS.folder}打开</button>
+    </div>` : '<div class="bk-muted">正在读取备份信息…</div>';
+
+  let bodyHtml = '', footHint = '', footBtns = '';
+  if (tab === 'backup') {
+    bodyHtml = `
+      ${App._bkErr ? `<div class="bk-banner err">${esc(App._bkErr)}</div>` : ''}
+      <div class="bk-sec-h">
+        <span class="bk-sec-t">本月完整快照</span>
+        <span class="bk-tag-note">独立物理副本，可直接拷贝使用</span>
+      </div>
+      <div class="bk-chips">
+        <span class="bk-chip">事项与事件记录</span><span class="bk-chip">便签与图片</span>
+        <span class="bk-chip">全部附件文件</span><span class="bk-chip">当日总结</span><span class="bk-chip">模型配置</span>
+      </div>
+      <p class="bk-desc">${st && st.monthDone
+        ? `本月（${esc(st.month)}）已有一份完整备份。立即备份会先把当前最新修改保存到磁盘，再重新完整复制并替换本月备份文件夹；其他月份的历史备份不受影响。`
+        : '点击右侧按钮立即创建本月的完整备份。月内再次手动备份会更新该月快照；进入下个月后会自动生成新的月度备份。'}</p>`;
+    footHint = busy ? '正在备份中，请稍候…' : '备份文件保存在本地，所有历史快照永不自动删除';
+    footBtns = `
+      <button class="bk-btn" data-bk-act="close" ${busy ? 'disabled' : ''}>取消</button>
+      <button class="bk-btn primary" data-bk-act="do-backup" ${busy || !st ? 'disabled' : ''}>${busy ? '<span class="bk-spin"></span>正在备份…' : (st && st.monthDone ? '立即备份（更新本月）' : '立即备份（新建）')}</button>`;
+  } else {
+    const list = (st && st.backups) || [];
+    bodyHtml = `
+      <div class="bk-banner warn">${BK_ICONS.warn}<div>恢复会将数据还原到所选备份的状态。开始前会<b>自动为当前数据创建一份「恢复前保险存档」</b>（下方带盾牌图标的条目），即使恢复错了也能随时还原回来。</div></div>
+      ${App._bkErr ? `<div class="bk-banner err">${esc(App._bkErr)}</div>` : ''}
+      ${busy ? '<div class="bk-banner info"><span class="bk-spin" style="border-color:rgba(127,127,127,.3);border-top-color:currentColor;margin-top:4px"></span><div>正在恢复数据并建立保险存档，完成后将自动重新载入界面…</div></div>' : ''}
+      <div class="bk-list">
+        ${list.length ? list.map((b) => `
+          <div class="bk-item">
+            <div class="bk-item-ico ${b.kind === 'pre-restore' ? 'shield' : ''}">${b.kind === 'pre-restore' ? BK_ICONS.shield : BK_ICONS.cal}</div>
+            <div class="bk-item-l">
+              <div class="bk-item-t">${esc(b.label)}</div>
+              <div class="bk-item-meta">${esc(fmtBackupTime(b.at))} · 附件 ${b.attachmentCount} 个 · ${fmtSize(b.totalBytes)}</div>
+            </div>
+            <button class="bk-btn sm" data-bk-act="do-restore" data-id="${esc(b.id)}" ${busy ? 'disabled' : ''}>恢复</button>
+          </div>`).join('') : '<div class="bk-empty">暂无可恢复的备份</div>'}
+      </div>`;
+    footHint = `共 ${list.length} 份可用备份存档`;
+    footBtns = `<button class="bk-btn" data-bk-act="close" ${busy ? 'disabled' : ''}>关闭</button>`;
+  }
+
+  box.innerHTML = `
+    <div class="bk-head">
+      <div class="bk-ico">${BK_ICONS.db}</div>
+      <div>
+        <div class="bk-title">备份与恢复</div>
+        <div class="bk-sub">完整独立的数据快照，安全守护事项、附件与总结</div>
+      </div>
+      <button class="bk-close" data-bk-act="close" title="关闭" ${busy && tab === 'restore' ? 'disabled' : ''}>${BK_ICONS.close}</button>
+    </div>
+    <div class="bk-overview">${infoRows}</div>
+    <div class="bk-tabs">
+      <button class="bk-tab ${tab === 'backup' ? 'on' : ''}" data-bk-act="tab-backup">备份数据</button>
+      <button class="bk-tab ${tab === 'restore' ? 'on' : ''}" data-bk-act="tab-restore">从备份恢复</button>
+    </div>
+    <div class="bk-body">${bodyHtml}</div>
+    <div class="bk-foot">
+      <span class="bk-foot-hint">${esc(footHint)}</span>
+      <div class="bk-foot-btns">${footBtns}</div>
+    </div>`;
+}
+
+async function onBackupModalClick(e) {
+  const t = e.target.closest('[data-bk-act]');
+  if (!t) { if (e.target.id === 'backup-ov') closeBackupModal(); return; }
+  const act = t.dataset.bkAct;
+  if (act === 'close') { closeBackupModal(); return; }
+  if (act === 'open-dir') { if (window.api.backupOpenFolder) window.api.backupOpenFolder(); return; }
+  if (App._bkBusy) return;
+  if (act === 'tab-backup' || act === 'tab-restore') {
+    App._bkTab = act === 'tab-backup' ? 'backup' : 'restore';
+    App._bkErr = null;
+    renderBackupModal();
+    const st = await fetchBackupStatus();
+    if (st && document.getElementById('backup-ov')?.classList.contains('show')) renderBackupModal(st);
+    return;
+  }
+  if (act === 'do-backup') {
+    const st = App._bkStatus || {};
+    const overwrite = !!st.monthDone;
+    const yes = await uiConfirm(
+      overwrite
+        ? `确定要用当前最新数据更新本月备份（${st.month}）吗？\n\n将完整重新复制全部事项、附件图片、总结与配置，覆盖该月现有备份；其他历史月份保持不变。`
+        : `确定要立即新建本月备份（${st.month}）吗？\n\n将完整复制全部事项、附件图片、总结与配置，生成一份独立的物理副本。`,
+      { okText: overwrite ? '确认更新备份' : '开始备份' }
+    );
+    if (!yes) return;
+    App._bkBusy = true; App._bkErr = null; renderBackupModal();
+    try {
+      await saveNow(); // 先把防抖中的最新改动落盘
+      const r = await window.api.backupNow();
+      if (r && r.ok) toast(`已完整备份到 backups\\${r.info.month}（附件 ${r.info.attachmentCount} 个）`);
+      else App._bkErr = '备份未完成：' + ((r && r.error) || '未知原因');
+    } catch (err) { App._bkErr = '备份失败：' + (err.message || err); }
+    App._bkBusy = false;
+    const st2 = await fetchBackupStatus();
+    renderBackupModal(st2);
+    return;
+  }
+  if (act === 'do-restore') {
+    const id = t.dataset.id;
+    const item = ((App._bkStatus && App._bkStatus.backups) || []).find((b) => b.id === id);
+    const label = item ? item.label : id;
+    const yes = await uiConfirm(
+      `确定要从「${label}」恢复数据吗？\n\n当前事项与模型配置将还原为该备份的内容（附件只补充/覆盖同名文件，不额外删除磁盘文件）。\n恢复前会自动为当前数据生成一份「恢复前保险存档」。\n\n恢复完成后应用将自动重新载入。`,
+      { okText: '确认恢复', danger: true }
+    );
+    if (!yes) return;
+    App._bkTab = 'restore'; App._bkBusy = true; App._bkErr = null; renderBackupModal();
+    // 关键：恢复期间冻结渲染进程的自动/卸载落盘，防止内存旧状态把刚恢复的 data.json 覆盖回去
+    App._restoring = true;
+    clearTimeout(App._saveTimer); App._saveTimer = null;
+    try {
+      const r = await window.api.backupRestore(id);
+      if (r && r.ok) {
+        toast('恢复成功，正在重新载入…');
+        setTimeout(() => { location.reload(); }, 500);
+        return; // 保持 App._restoring = true 直到 reload，阻止 beforeunload 保存旧内存
+      }
+      App._restoring = false;
+      App._bkErr = '恢复失败：' + ((r && r.error) || '未知原因');
+    } catch (err) {
+      App._restoring = false;
+      App._bkErr = '恢复失败：' + (err.message || err);
+    }
+    App._bkBusy = false;
+    renderBackupModal();
+  }
+}
+
+function openBackupModal() {
+  App._bkTab = 'backup';
+  App._bkErr = null;
+  App._bkBusy = false;
+  App._bkStatus = null;
+  renderBackupModal();
+  fetchBackupStatus().then((st) => { if (st && document.getElementById('backup-ov')?.classList.contains('show')) renderBackupModal(st); });
+}
+
+function bindBackupUI() {
+  const btn = document.getElementById('backup-btn');
+  if (btn) btn.addEventListener('click', openBackupModal);
+}
+
 /* ---------- 应用内异步确认弹窗 ----------
    替代同步 confirm()：Electron 下同步对话框会阻塞渲染进程，
    关闭后 Windows 原生焦点可能卡死（点击/输入失效），故全部改为不阻塞的应用内弹窗 */
@@ -85,19 +293,70 @@ function uiConfirm(msg, opts = {}) {
 }
 
 /* ---------- 持久化 ---------- */
-function save() {
+let _lastSaveErrAt = 0;
+function onSaveFail(err) {
+  console.error('[迹序] data.json 保存失败：', err);
+  const now = Date.now();
+  if (now - _lastSaveErrAt > 5000) {
+    _lastSaveErrAt = now;
+    toast('保存失败：无法写入 data.json（' + ((err && err.message) || String(err)) + '）。请及时备份或重启后重试');
+  }
+}
+function saveNow() { // 立即落盘（物理删除附件文件等不可撤销动作后调用，避免先删文件后落盘的窗口期）
   clearTimeout(App._saveTimer);
-  App._saveTimer = setTimeout(() => { App._saveTimer = null; window.api.saveData(App.state); }, 250);
+  App._saveTimer = null;
+  if (App._restoring) return Promise.resolve(false);
+  return Promise.resolve(window.api.saveData(App.state)).catch(onSaveFail);
+}
+function save() {
+  if (App._restoring) return;
+  clearTimeout(App._saveTimer);
+  App._saveTimer = setTimeout(() => { App._saveTimer = null; if (!App._restoring) window.api.saveData(App.state).catch(onSaveFail); }, 250);
 }
 // 卸载/刷新前把还挂在防抖上的改动立刻落盘（尽力而为的兜底）
 window.addEventListener('beforeunload', () => {
-  if (App._saveTimer) { clearTimeout(App._saveTimer); App._saveTimer = null; window.api.saveData(App.state); }
+  if (App._restoring) return;
+  if (App._saveTimer) { saveNow(); }
 });
 
-/* ---------- 事件日志 ---------- */
-function addEvent(node, type, text, file) {
-  node.events.push({ id: uid(), ts: Date.now(), type, text, file: file || null });
-  node.updatedAt = Date.now();
+/* ---------- 事件日志（M1：扁平 eventLog，spec §2.3）----------
+   一个用户动作 = 恰好一条 origin=user 事件；结构回声（priority/highlight 等）一律
+   attr.echo + origin=system，默认不出现在动态流、统计与总结输入。动态流排序与
+   coverage 一律使用 occurred_at（M1 中 occurred_at 与 recorded_at 同刻写入，补记编辑属 M2/R3）。 */
+function logEvent(type, nodeId, parentId, payload, opts = {}) {
+  const e = {
+    id: uid(), type,
+    origin: opts.origin || 'user',
+    occurred_at: opts.occurred_at || Core.isoNow(),
+    recorded_at: Core.isoNow(),
+    node_id: nodeId,
+    parent_id: parentId != null ? parentId : null,
+    payload: payload || {},
+  };
+  App.state.eventLog.push(e);
+  const n = getTask(nodeId);
+  if (n) n.updatedAt = Date.now();
+  return e;
+}
+
+/* 节点在事件日志中的全部事件（含挂在被删子树根上、按 parent_id 归入本节点时间轴的 node.deleted） */
+function nodeEvents(id) {
+  return App.state.eventLog.filter((e) => e.node_id === id || (e.type === 'node.deleted' && e.parent_id === id));
+}
+
+/* 某日可见 user 事件（回声与手动隐藏的默认不可见口径，供动态视图/统计/总结） */
+const dayEvents = (day) => Core.dayUserEvents(App.state.eventLog, day);
+
+/* 状态流转（R2）：字段 + 事件一起写。唯一自动转移 = 首条备注 todo→doing（origin=auto）；
+   done / dropped 只能由用户显式设置，不存在任何自动写入终态的代码路径 */
+function changeStatus(t, to, trigger, opts = {}) {
+  const from = t.status;
+  t.status = to;
+  t.status_source = opts.origin === 'auto' ? 'auto' : 'user';
+  t.completedAt = to === 'done' ? Date.now() : null;
+  t.abortedAt = to === 'dropped' ? Date.now() : null;
+  if (to !== 'waiting') t.waiting_on = null;
+  logEvent('status.changed', t.id, t.parentId || null, { from, to, trigger }, opts);
 }
 
 /* ---------- 树操作 ---------- */
@@ -165,18 +424,23 @@ function detach(id) {
 
 /* ---------- 节点增删改 ---------- */
 function makeNode(title, priority, dueDate) {
+  // 注意高优先级是 0，不能用 Number(priority) || 1（会把 0 吃掉成 1）；空串/null/undefined 回落默认中优先级 1
+  const np = (priority === '' || priority == null) ? NaN : Number(priority);
   return {
-    id: uid(), title, note: '', priority: Number(priority) || 1,
-    status: 'active', completed: false, completedAt: null, aborted: false, abortedAt: null, archivedAt: null,
-    highlight: false, dueDate: dueDate || '', parentId: null,
+    id: uid(), title, note: '', priority: (np === 0 || np === 1 || np === 2) ? np : 1,
+    status: 'todo', status_source: 'user',           // 工作流状态枚举（R2）
+    waiting_on: null,                                 // 仅 status=waiting 时有意义（M1 无录入入口）
+    archived: false,                                  // 与工作流状态正交的归档位
+    completedAt: null, abortedAt: null, archivedAt: null,
+    highlight: false, due_at: dueDate || null, parentId: null,
     createdAt: Date.now(), updatedAt: Date.now(),
-    children: [], events: [], tags: [],
+    children: [], events: [], tags: [],               // node.events 为旧版只读遗留，新事件一律进 eventLog
   };
 }
 
 function createTask(title, priority, dueDate) {
   const t = makeNode(title, priority, dueDate);
-  addEvent(t, 'created', '创建事项' + (dueDate ? `，截止 ${dueDate}` : ''));
+  logEvent('node.created', t.id, null, { title, ...(dueDate ? { due_at: dueDate } : {}) }); // R1：创建只发一条 user 事件
   App.state.roots.unshift(t);
   buildIndex();
   App.selectedId = t.id;
@@ -190,8 +454,7 @@ function createChild(parentId, title) {
   const p = pE.node;
   const c = makeNode(title.trim(), p.priority, '');
   c.parentId = p.id;
-  addEvent(c, 'created', `创建为「${esc(p.title)}」的分项`);
-  addEvent(p, 'subtask-add', `添加分项：${esc(title.trim())}`);
+  logEvent('node.created', c.id, p.id, { title: c.title }); // R1：不再向父项发结构回声
   p.children.push(c);
   buildIndex(); save(); refresh();
   return c;
@@ -199,57 +462,54 @@ function createChild(parentId, title) {
 
 function toggleComplete(id) {
   const t = getTask(id); if (!t) return;
-  t.completed = !t.completed;
-  t.completedAt = t.completed ? Date.now() : null;
-  if (t.completed) { t.aborted = false; t.abortedAt = null; } // 完成与放弃互斥
-  addEvent(t, t.completed ? 'complete' : 'reopen', t.completed ? '标记完成' : '恢复进行中');
+  changeStatus(t, t.status === 'done' ? 'doing' : 'done', 'manual');
   save(); refresh(); Detail.render(t);
 }
 
 /* 放弃：未完成但综合考虑后无需再做，留痕可恢复（与完成互斥） */
 function toggleAbort(id) {
   const t = getTask(id); if (!t) return;
-  t.aborted = !t.aborted;
-  t.abortedAt = t.aborted ? Date.now() : null;
-  if (t.aborted) { t.completed = false; t.completedAt = null; }
-  addEvent(t, t.aborted ? 'abort' : 'reopen', t.aborted ? '标记放弃（无需完成）' : '恢复进行中');
+  changeStatus(t, t.status === 'dropped' ? 'doing' : 'dropped', 'manual');
   save(); refresh(); Detail.render(t);
-  toast(t.aborted ? '已标记放弃（留痕，可随时恢复）' : '已恢复进行中');
+  toast(t.status === 'dropped' ? '已标记放弃（留痕，可随时恢复）' : '已恢复进行中');
 }
 
+/* 归档位翻转（archived 与工作流状态正交，spec §2.1）；仅主项可归档 */
 function setArchive(id, arch) {
   const t = getTask(id); if (!t) return;
   if (arch && t.parentId) { toast('仅主项可归档（归档主项会连同其全部分项）'); return; }
   const apply = () => {
-    if (arch) { t.status = 'archived'; t.archivedAt = Date.now(); addEvent(t, 'archive', `归档${countDesc(t) ? '（含分项）' : ''}`); }
-    else { t.status = 'active'; t.archivedAt = null; addEvent(t, 'restore', '从归档恢复'); }
+    t.archived = arch;
+    t.archivedAt = arch ? Date.now() : null;
+    logEvent('archived.changed', t.id, null, { to: arch, ...(arch && countDesc(t) ? { with_descendants: true } : {}) });
     save(); refresh(); Detail.render(t);
     toast(arch ? '已归档' : '已恢复进行中');
   };
-  if (arch && !t.completed) {
+  if (arch && t.status !== 'done') {
     uiConfirm(`「${t.title}」尚未标记完成，确定要归档吗？`, { okText: '归档' }).then((ok) => { if (ok) apply(); });
   } else apply();
 }
 
 function deleteNode(id) {
   const e = App.index.get(id); if (!e) return;
-  // 整棵子树时间轴里引用的附件文件一并清理（storedName 全局唯一，无他处引用）
-  const files = [];
-  (function collect(n) {
-    (n.events || []).forEach((ev) => { if (ev.file && ev.file.storedName) files.push(ev.file.storedName); });
-    (n.children || []).forEach(collect);
-  })(e.node);
+  // 整棵子树在事件日志里的产物事件：附件文件一并清理（stored_name 全局唯一，无他处引用）；
+  // 事件本体按 spec 保留在日志中（payload.gone 标记文件已随节点删除）
+  const ids = new Set();
+  (function collect(n) { ids.add(n.id); (n.children || []).forEach(collect); })(e.node);
+  const desc = countDesc(e.node);
+  App.state.eventLog.forEach((ev) => {
+    if (ev.type === 'attachment.added' && ids.has(ev.node_id) && ev.payload.stored_name && !ev.payload.gone) {
+      window.api.deleteAttachment(ev.payload.stored_name);
+      ev.payload.gone = true;
+    }
+  });
   const arr = siblingArr(e.parent);
   const i = arr.findIndex((x) => x.id === id);
-  // 删除分项在父项时间轴留痕（子树自身的记录随节点移除，父项是唯一记录点）；顶层主项无父项，整树移除
-  if (e.parent) {
-    const desc = countDesc(e.node);
-    addEvent(e.parent, 'subtask-del', `删除分项：${esc(e.node.title)}${desc ? `（含 ${desc} 个子分项）` : ''}`);
-  }
+  // 删除留痕：node.deleted 挂被删子树根（node_id=根、parent_id=父），父项时间轴按 parent_id 聚合展示
+  logEvent('node.deleted', id, e.parent ? e.parent.id : null, { title: e.node.title, descendant_count: desc });
   if (i >= 0) arr.splice(i, 1);
-  files.forEach((f) => window.api.deleteAttachment(f));
   if (App.selectedId === id) { App.selectedId = null; Detail.close(); renderList(); }
-  buildIndex(); save(); refresh(); toast('已删除');
+  buildIndex(); saveNow(); refresh(); toast('已删除');
 }
 
 /* ---------- 今日视图：移出 / 加入 ---------- */
@@ -264,8 +524,8 @@ function todaySkip(id) {
 
 function todayAdd(id) {
   const n = getTask(id); if (!n) return;
-  if (n.completed && !doneToday(n)) { toast('已完成的事项不会显示在今日视图'); return; }
-  if (n.aborted && !abortedToday(n)) { toast('已放弃的事项不会显示在今日视图'); return; }
+  if (n.status === 'done' && !doneToday(n)) { toast('已完成的事项不会显示在今日视图'); return; }
+  if (n.status === 'dropped' && !abortedToday(n)) { toast('已放弃的事项不会显示在今日视图'); return; }
   if (inTodaySet(n)) { toast('已在今日事项中'); return; }
   // 清除自身及祖先链上的“今日不做”标记，使整条路径恢复显示
   n.todaySkip = false;
@@ -336,17 +596,15 @@ function computeTodayFlags() {
 }
 /* 当日完成/当日放弃：今天标记的仍保留在今日视图（划线），隔天自动不再显示 */
 function doneToday(n) {
-  return n.status === 'active' && n.completed && !!n.completedAt
-    && dstr(new Date(n.completedAt)) === todayStr();
+  return n.status === 'done' && !!n.completedAt && dstr(new Date(n.completedAt)) === todayStr();
 }
 function abortedToday(n) {
-  return n.status === 'active' && n.aborted && !!n.abortedAt
-    && dstr(new Date(n.abortedAt)) === todayStr();
+  return n.status === 'dropped' && !!n.abortedAt && dstr(new Date(n.abortedAt)) === todayStr();
 }
-/* 属于今日集合：进行中、未完成未放弃（或当日完成/当日放弃）、自身及祖先今天均未“今日不做” */
+/* 属于今日集合：未归档、未完成未放弃（或当日完成/当日放弃）、自身及祖先今天均未“今日不做” */
 function inTodaySet(n) {
-  return n.status === 'active' && n.todaySkip !== todayStr() && !App._todayAncSkip.get(n.id)
-    && ((!n.completed && !n.aborted) || doneToday(n) || abortedToday(n));
+  return !n.archived && n.todaySkip !== todayStr() && !App._todayAncSkip.get(n.id)
+    && (n.status === 'todo' || n.status === 'doing' || n.status === 'waiting' || doneToday(n) || abortedToday(n));
 }
 /* 是否渲染：自身或子孙在今日集合（已完成父项作为上下文展示） */
 function todayShow(n) { return inTodaySet(n) || n.children.some(todayShow); }
@@ -360,7 +618,7 @@ const viewTag = () => App.tagFilter[App.view] || null;
 /* 各视图下，节点 n 的可见子节点 */
 function visibleKids(n) {
   return n.children.filter((c) => {
-    if (c.status === 'archived') return false;
+    if (c.archived) return false;
     if (App.view === 'archived') return true;
     if (App.view === 'today') return todayShow(c) && (noFilter() || subtreeHasMatch(c));
     return noFilter() || subtreeHasMatch(c);
@@ -370,13 +628,13 @@ function visibleKids(n) {
 function visibleRoots() {
   if (App.view === 'archived') {
     const out = [];
-    (function walk(list) { for (const n of list) { if (n.status === 'archived') out.push(n); else walk(n.children); } })(App.state.roots);
+    (function walk(list) { for (const n of list) { if (n.archived) out.push(n); else walk(n.children); } })(App.state.roots);
     const base = App.tagFilter.archived ? out.filter((n) => subtreeHasTag(n, App.tagFilter.archived)) : out;
     return noFilter() ? base : base.filter(nodeMatches);
   }
   const tag = viewTag(); // 标签筛选与搜索/优先级/高亮可叠加（今日视图再叠加今日集合）
   return App.state.roots.filter((r) => {
-    if (r.status !== 'active') return false;
+    if (r.archived) return false;
     if (tag && !subtreeHasTag(r, tag)) return false;
     if (App.view === 'today') return todayShow(r) && (noFilter() || subtreeHasMatch(r));
     return noFilter() || subtreeHasMatch(r);
@@ -385,54 +643,58 @@ function visibleRoots() {
 
 /* ---------- 列表渲染 ---------- */
 function dueBadge(n) {
-  if (!n.dueDate) return '';
+  if (!n.due_at) return '';
   const today = todayStr();
   // 已完成：按完成日对照截止日，显示提前/按期/逾期完成（不再随时间增长"逾期 x 天"）
-  if (n.completed) {
+  if (n.status === 'done') {
     let doneAt = n.completedAt;
-    if (!doneAt) { // 旧数据无 completedAt：退回时间轴里最后一次"标记完成"
-      for (let i = n.events.length - 1; i >= 0; i--) if (n.events[i].type === 'complete') { doneAt = n.events[i].ts; break; }
+    if (!doneAt) { // 兜底：节点无 completedAt 时退回事件日志里最后一次转入 done 的 status.changed
+      for (let i = App.state.eventLog.length - 1; i >= 0; i--) {
+        const ev = App.state.eventLog[i];
+        if (ev.type === 'status.changed' && ev.node_id === n.id && ev.payload.to === 'done') { doneAt = Date.parse(ev.occurred_at); break; }
+      }
     }
     if (doneAt) {
-      const diff = Math.round((new Date(n.dueDate) - new Date(dstr(new Date(doneAt)))) / 864e5);
+      const diff = Math.round((new Date(n.due_at) - new Date(dstr(new Date(doneAt)))) / 864e5);
       if (diff > 0) return `<span class="t-due future">已提前 ${diff} 天完成</span>`;
       if (diff === 0) return `<span class="t-due future">已按期完成</span>`;
       return `<span class="t-due over">逾期 ${-diff} 天完成</span>`;
     }
   }
-  let cls = 'future', label = n.dueDate;
-  if (n.dueDate < today) {
+  let cls = 'future', label = n.due_at;
+  if (n.due_at < today) {
     cls = 'over';
-    const days = Math.round((new Date(today) - new Date(n.dueDate)) / 864e5);
+    const days = Math.round((new Date(today) - new Date(n.due_at)) / 864e5);
     label = `逾期 ${days} 天`;
-  } else if (n.dueDate === today) { cls = 'today'; label = '今天截止'; }
+  } else if (n.due_at === today) { cls = 'today'; label = '今天截止'; }
   return `<span class="t-due ${cls}">${label}</span>`;
 }
 
 function rowHtml(n, level) {
   const kids = visibleKids(n);
   const collapsed = App.collapsed[App.view].has(n.id);
-  const doneKids = n.children.filter((k) => k.completed).length;
+  const doneKids = n.children.filter((k) => k.status === 'done').length;
   const prog = n.children.length
     ? `<span class="t-prog"><span class="bar"><i style="width:${(doneKids / n.children.length) * 100}%"></i></span>${doneKids}/${n.children.length}</span>` : '';
-  const atts = n.events.filter((e) => e.type === 'attachment').length;
-  const hasNote = n.events.some((e) => e.type === 'note');
+  const nEvs = nodeEvents(n.id);
+  const atts = nEvs.filter((e) => e.type === 'attachment.added' && !e.payload.gone).length;
+  const hasNote = nEvs.some((e) => e.type === 'note.added');
   const sub = n.parentId ? `<span class="t-lvl">L${level}</span>` : '';
   const acts = [];
   if (level < 3 && App.view !== 'archived') acts.push(`<button class="t-ico" data-act="addchild" data-id="${n.id}" title="添加分项">＋</button>`);
   if (App.view === 'archived') acts.push(`<button class="t-ico" data-act="restore" data-id="${n.id}" title="移出归档">↩</button>`);
 
   let html = `
-  <div class="task p${n.priority} lvl${level} ${n.completed ? 'done' : ''} ${n.aborted ? 'aborted' : ''} ${n.highlight ? 'hl' : ''} ${App.selectedId === n.id ? 'sel' : ''}"
+  <div class="task p${n.priority} lvl${level} ${n.status === 'done' ? 'done' : ''} ${n.status === 'dropped' ? 'aborted' : ''} ${n.highlight ? 'hl' : ''} ${App.selectedId === n.id ? 'sel' : ''}"
        data-id="${n.id}" draggable="true" style="--ind:${(level - 1) * 22}px">
     ${kids.length ? `<button class="caret ${collapsed ? '' : 'open'}" data-act="fold" data-id="${n.id}">▸</button>` : '<span class="caret none"></span>'}
-    <button class="tick ${n.completed ? 'ok' : ''} ${n.aborted ? 'abort' : ''}" data-act="tick" data-id="${n.id}" title="${n.aborted ? '已放弃 · 点击标记完成' : '完成/恢复'}">${n.completed ? '✓' : (n.aborted ? '⊘' : '')}</button>
+    <button class="tick ${n.status === 'done' ? 'ok' : ''} ${n.status === 'dropped' ? 'abort' : ''}" data-act="tick" data-id="${n.id}" title="${n.status === 'dropped' ? '已放弃 · 点击标记完成' : '完成/恢复'}">${n.status === 'done' ? '✓' : (n.status === 'dropped' ? '⊘' : '')}</button>
     <div class="t-main" data-act="open" data-id="${n.id}">
       <div class="t-title"><span class="t-title-text">${esc(n.title)}</span>${(n.tags || []).length ? `<span class="t-tags" title="${esc(n.tags.join('、'))}">${n.tags.map((t) => `<i>${esc(t)}</i>`).join('')}</span>` : ''}</div>
       <div class="t-meta">${sub}${prog}${dueBadge(n)}
         ${hasNote ? '<span title="有备注">🗎</span>' : ''}
         ${atts ? `<span title="节点产物 ${atts} 个">📎 ${atts}</span>` : ''}
-        <span>${n.status === 'archived' ? `归档于 ${fmtTs(n.archivedAt)}` : n.aborted ? `⊘ 放弃于 ${fmtTs(n.abortedAt)}` : `更新于 ${fmtTs(n.updatedAt)}`}</span>
+        <span>${n.archived ? `归档于 ${fmtTs(n.archivedAt)}` : n.status === 'dropped' ? `⊘ 放弃于 ${fmtTs(n.abortedAt)}` : `更新于 ${fmtTs(n.updatedAt)}`}</span>
       </div>
     </div>
     ${n.highlight ? '<span class="t-star" title="高亮">★</span>' : ''}
@@ -475,10 +737,10 @@ function archiveGroups(roots) {
 function viewTagNodes() {
   if (App.view === 'archived') {
     const out = [];
-    (function walk(list) { for (const n of list) { if (n.status === 'archived') out.push(n); else walk(n.children); } })(App.state.roots);
+    (function walk(list) { for (const n of list) { if (n.archived) out.push(n); else walk(n.children); } })(App.state.roots);
     return out;
   }
-  const roots = App.state.roots.filter((r) => r.status === 'active');
+  const roots = App.state.roots.filter((r) => !r.archived);
   return App.view === 'today' ? roots.filter(todayShow) : roots;
 }
 /* mode: 'bar' = 归档独立标签栏（带「🏷 标签」字样与「全部」按钮）；
@@ -489,8 +751,10 @@ function tagBarHtml(mode) {
   const names = new Set();
   const collect = (n) => { for (const t of n.tags || []) names.add(t); n.children.forEach(collect); };
   nodes.forEach(collect); // 分项打的标签也收入（与筛选的子树口径一致）
+  // 当前选中的标签已不在可选集合中（最后一个带该标签的事项被删/改标）→ 立即清掉失效筛选，避免列表隐形卡死
+  let cur = viewTag();
+  if (cur && !names.has(cur)) { App.tagFilter[App.view] = null; cur = null; }
   if (!names.size) return '';
-  const cur = viewTag();
   const entries = [...names].map((t) => [t, nodes.filter((n) => subtreeHasTag(n, t)).length])
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
   const chips = entries.map(([t, c]) =>
@@ -535,19 +799,17 @@ function renderList() {
 
 function renderSidebar() {
   const today = todayStr();
-  const act = [], all = [];
+  const act = [];
   (function walk(list) {
-    for (const n of list) { all.push(n); if (n.status === 'active') act.push(n); walk(n.children); }
+    for (const n of list) { if (!n.archived) act.push(n); walk(n.children); }
   })(App.state.roots);
-  const overdue = act.filter((n) => n.dueDate && n.dueDate < today && !n.completed && !n.aborted).length;
-  const roots = App.state.roots.filter((r) => r.status === 'active').length;
+  const overdue = act.filter((n) => n.due_at && n.due_at < today && !Core.isTerminal(n.status)).length;
+  const roots = App.state.roots.filter((r) => !r.archived).length;
   const todayN = App.state.roots.filter(todayShow).length; // 统一口径：只数顶层主项（今日视图实际展示的主项行数）
   document.getElementById('count-today').textContent = todayN;
   document.getElementById('count-active').textContent = roots;
-  document.getElementById('count-archived').textContent = App.state.roots.filter((r) => r.status === 'archived').length;
-  const digestN = all.reduce((acc, n) =>
-    acc + n.events.filter((ev) => ev.type !== 'today' && !ev.hidden && dstr(new Date(ev.ts)) === App.digestDate).length, 0);
-  document.getElementById('count-digest').textContent = digestN;
+  document.getElementById('count-archived').textContent = App.state.roots.filter((r) => r.archived).length;
+  document.getElementById('count-digest').textContent = dayEvents(App.digestDate).length;
   document.getElementById('stats').innerHTML =
     `今日待办主项 <b>${todayN}</b> 项<br>逾期 <b>${overdue}</b> 项<br>进行中主项 <b>${roots}</b> · 分项 <b>${act.length - roots}</b>`;
 }
@@ -699,7 +961,7 @@ function bindPinboard() {
       const pin = App.state.pinboard.find((x) => x.id === del.dataset.del);
       if (pin && pin.file) window.api.deleteAttachment(pin.file.storedName); // 附件文件一并删除（storedName 唯一，无他处引用）
       App.state.pinboard = App.state.pinboard.filter((p) => p.id !== del.dataset.del);
-      save(); renderPinboard();
+      saveNow(); renderPinboard();
       return;
     }
     const dot = e.target.closest('[data-pcolor]');
@@ -880,61 +1142,51 @@ function bindPaste() {
   });
 }
 
-/* ---------- 动态视图：按日聚合所有事项的事件 ---------- */
+/* ---------- 动态视图：按日聚合事件日志（语义单元 + 立项合并展示）---------- */
 function shiftDay(day, delta) {
   const d = new Date(day + 'T00:00:00');
   d.setDate(d.getDate() + delta);
   return dstr(d);
 }
 
-function digestItems(day = App.digestDate, raw = false) {
-  const q = raw ? '' : App.search.toLowerCase();
-  const items = [];
-  function walk(n, path, root) {
-    const p = path.concat(n.title);
-    for (const ev of n.events) {
-      // 标签增删属整理动作而非工作动态，不进动态视图（任务自身时间轴仍保留）
-      if (ev.type === 'today' || ev.type === 'move' || ev.type === 'tag' || ev.hidden) continue;
-      if (dstr(new Date(ev.ts)) !== day) continue;
-      items.push({ ev, node: n, path: p, root }); // root＝顶层主任务（按主任务分列时的分组键）
-    }
-    n.children.forEach((c) => walk(c, p, root));
-  }
-  App.state.roots.forEach((r) => walk(r, [], r));
-  return items.filter((it) => {
-    if (!raw && !App.tlFilter[evCat(it.ev.type)]) return false;
-    if (q && !(it.node.title + ' ' + (it.ev.text || '')).toLowerCase().includes(q)) return false;
+/* 当日可见单元（Core.digestUnits 已做立项合并与回声过滤），再套时间轴分类开关与搜索 */
+function digestUnits(day = App.digestDate) {
+  const q = App.search.toLowerCase();
+  return Core.digestUnits(App.state, day).filter((u) => {
+    if (!App.tlFilter[u.cat]) return false;
+    if (q && !u.searchHay.includes(q)) return false;
     return true;
-  }).sort((a, b) => a.ev.ts - b.ev.ts);
+  });
 }
 
-function digestRowHtml(item, lane) { // lane＝落位到哪一列，其余列此行留空
-  const { ev, node, path } = item;
+function digestRowHtml(u, lane) { // lane＝落位到哪一列，其余列此行留空
   let body;
-  if (ev.type === 'note') {
-    body = `<div class="ev-card"><div class="ev-note-text">${esc(ev.text)}</div></div>`;
-  } else if (ev.type === 'attachment' && ev.file) {
-    body = Detail.attachBodyHtml(ev);
+  if (u.kind === 'note') {
+    body = `<div class="ev-card"><div class="ev-note-text">${esc(u.ev.payload.text)}</div></div>`;
+  } else if (u.kind === 'file') {
+    body = Detail.attachBodyHtml(u.ev);
+  } else if (u.planned) {
+    body = `<div class="ev-title">新建：${esc(u.ev.payload.title)}${u.ev.payload.due_at ? `（截止 ${esc(u.ev.payload.due_at)}）` : ''}</div>`
+      + `<div class="ev-planned" title="立项时一并规划的子项（计划，非完成）">立项分项：${u.planned.map(esc).join('、')}</div>`;
   } else {
-    body = `<div class="ev-title">${ev.text}</div>`;
+    const parentTitle = u.ev.parent_id && getTask(u.ev.parent_id) ? getTask(u.ev.parent_id).title : u.ev.payload.parent_title;
+    body = `<div class="ev-title">${esc(Core.evLabel(u.ev, parentTitle))}</div>`;
   }
-  const parentPath = path.slice(0, -1).map(esc).join(' <i>›</i> ');
-  const hhmm = (ts) => { const d = new Date(ts); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
-  return `<div class="ev ${evCat(ev.type)}">
+  const parentPath = u.path.map(esc).join(' <i>›</i> ');
+  return `<div class="ev ${u.cat}${u.alive ? '' : ' ghost'}">
     <div class="dg-cell" style="grid-column:${lane + 1}">
       <span class="ev-dot"></span>
-      <div class="dg-task" data-act="open" data-id="${node.id}" title="点击打开该事项">${parentPath ? parentPath + ' <i>›</i> ' : ''}<b>${esc(node.title)}</b></div>
+      <div class="dg-task"${u.alive ? ` data-act="open" data-id="${u.nodeId}" title="点击打开该事项"` : ' title="该节点已删除"'}>${parentPath ? parentPath + ' <i>›</i> ' : ''}<b>${esc(u.nodeTitle)}</b></div>
       ${body}
-      <div class="ev-time">${hhmm(ev.ts)}</div>
+      <div class="ev-time">${u.time}</div>
     </div>
   </div>`;
 }
 
 /* 动态泳道归类：0 任务变动（新建/属性） 1 记录沉淀（备注/节点产物） 2 状态（完成/恢复/归档） */
-function dgColOf(ev) {
-  const c = evCat(ev.type);
-  if (c === 'note' || c === 'file') return 1;
-  if (c === 'status') return 2;
+function dgColOf(u) {
+  if (u.cat === 'note' || u.cat === 'file') return 1;
+  if (u.cat === 'status') return 2;
   return 0;
 }
 const DG_COLS = ['新建 / 属性', '备注 / 节点产物', '完成 / 状态变更'];
@@ -942,30 +1194,31 @@ const DG_COLS = ['新建 / 属性', '备注 / 节点产物', '完成 / 状态变
 function renderDigest() {
   const box = document.getElementById('task-list');
   const today = todayStr(), yesterday = shiftDay(today, -1);
-  const all = digestItems();
-  const cnt = (fn) => all.filter(fn).length;
-  const stats = `共 ${all.length} 条 · 备注 ${cnt((i) => i.ev.type === 'note')} · 产物 ${cnt((i) => i.ev.type === 'attachment')} · 完成 ${cnt((i) => ['complete', 'subtask-done'].includes(i.ev.type))} · 新建 ${cnt((i) => i.ev.type === 'created')}`;
-  const counts = DG_COLS.map((_, i) => all.filter((it) => dgColOf(it.ev) === i).length);
+  const all = digestUnits();
+  const stats = Core.statsLine(Core.buildDayStats(App.state.eventLog, App.state.roots, App.digestDate)); // 语义统计行（R6，LLM 失败降级亦展示此行）
+  const counts = DG_COLS.map((_, i) => all.filter((u) => dgColOf(u) === i).length);
   // 分组模式（按分类三泳道 / 按主任务分列）与列序，全局记忆；默认按主任务 + 最近活跃优先
   const layout = App.state.settings.dgLayout === 'cat' ? 'cat' : 'task';
   const order = App.state.settings.dgColOrder === 'list' ? 'list' : 'recent';
   let cols = null, colIdx = null;
   if (layout === 'task') {
     const byRoot = new Map();
-    all.forEach((it) => {
-      let c = byRoot.get(it.root.id);
-      if (!c) { c = { root: it.root, items: [], last: 0 }; byRoot.set(it.root.id, c); }
-      c.items.push(it);
-      if (it.ev.ts > c.last) c.last = it.ev.ts;
+    all.forEach((u) => {
+      let c = byRoot.get(u.rootId);
+      if (!c) { c = { rootId: u.rootId, title: u.path.length ? u.path[0] : u.nodeTitle, alive: u.alive, items: [], last: 0 }; byRoot.set(u.rootId, c); }
+      c.items.push(u);
+      c.alive = c.alive || u.alive;
+      if (!c.title || (u.alive && u.path.length)) c.title = u.path.length ? u.path[0] : u.nodeTitle;
+      if (u.ts > c.last) c.last = u.ts;
     });
     cols = [...byRoot.values()];
     if (order === 'recent') cols.sort((a, b) => b.last - a.last); // list 序＝事项树顺序（roots 首见序）
-    colIdx = new Map(cols.map((c, i) => [c.root.id, i]));
+    colIdx = new Map(cols.map((c, i) => [c.rootId, i]));
   }
   const N = Math.max(1, layout === 'task' ? cols.length : 3);
-  const laneOf = (it) => (layout === 'task' ? colIdx.get(it.root.id) : dgColOf(it.ev));
+  const laneOf = (u) => (layout === 'task' ? colIdx.get(u.rootId) : dgColOf(u));
   const heads = layout === 'task'
-    ? cols.map((c) => `<span data-act="open" data-id="${c.root.id}" title="${esc(c.root.title)} · ${c.items.length} 条动态，点击打开该主任务">${esc(c.root.title)}<i>${c.items.length}</i></span>`).join('')
+    ? cols.map((c) => `<span${c.alive ? ` data-act="open" data-id="${c.rootId}"` : ''} title="${esc(c.title)} · ${c.items.length} 条动态${c.alive ? '，点击打开该主任务' : '（该主任务已删除）'}">${esc(c.title)}<i>${c.items.length}</i></span>`).join('')
     : DG_COLS.map((label, i) => `<span>${label}<i>${counts[i]}</i></span>`).join('');
   const rails = Array.from({ length: N }, (_, k) => `<i style="left: calc((100% - 10px) * ${k} / ${N} + 22.5px)"></i>`).join('');
   const seg = (attr, opts, cur) => `<span class="dg-seg">${opts.map(([v, t]) =>
@@ -987,7 +1240,7 @@ function renderDigest() {
     <div class="dg-board"><div class="dg-inner" style="--cols: repeat(${N}, minmax(170px, 1fr)); min-width: ${N * 170}px">
       <div class="dg-heads${layout === 'task' ? ' by-task' : ''}">${heads}</div>
       <div class="timeline dg-rail">
-        ${all.length ? `<div class="dg-rails">${rails}</div>` + all.map((it) => digestRowHtml(it, laneOf(it))).join('')
+        ${all.length ? `<div class="dg-rails">${rails}</div>` + all.map((u) => digestRowHtml(u, laneOf(u))).join('')
           : '<div class="dg-empty">这一天没有动态（可切换日期，或检查上方分类开关）</div>'}
       </div>
     </div></div>
@@ -1004,51 +1257,58 @@ function renderDigest() {
 }
 
 /* ---------- LLM 当日总结（动态视图底部悬浮框）---------- */
-/* 应用固定段：语境 + 日期 + 分类语义（"新建分项 ≠ 已完成"等关键判断的根基，不开放修改）。
+/* 应用固定段：语境 + 日期 + JSON 快照 schema 说明（M1 起总结唯一输入为快照 JSON；
+   状态字段是事实的唯一来源，下游提示词不得推翻——固定段不开放修改）。
    弹层中以灰色只读形式展示（日期位显示「（当天）」） */
 function sumPromptFixedLines(day) {
   return [
-    '以下是一名用户在待办事项应用「迹序」中某一天的全部工作动态记录，格式为「时间 [分类] 事项路径：内容」。',
+    '以下是一名用户在待办事项应用「迹序」中某一天的工作记录，输入为当日 JSON 快照（唯一事实来源）。',
     `日期：${day}`,
     '',
-    '分类语义（总结时必须严格遵守）：',
-    '- [分项动态] 新建/删除了子待办：仅表示「计划要做这件事」，绝不代表已经做了（例：「添加分项：推送到xx」= 计划稍后推送，实际尚未推送）',
-    '- [状态变更] 事项状态翻转：只有其中的「标记完成」才代表该项工作实际做完；「标记放弃」= 综合考虑后决定不做（未完成），属于决策记录，不算完成；「恢复进行中」表示重新打开',
-    '- [属性修改] 创建事项或调整标题/优先级/截止日期/标签等，属于规划与整理动作，不是执行',
-    '- [节点产物] 留存的截图/文件等工作产出',
-    '- [备注] 工作过程中写下的文字记录',
+    '快照 schema 说明（总结时必须严格遵守）：',
+    '- coverage：当日记录的起止时间（HH:MM）。仅描述记录覆盖范围，不得用于推断未记录时段的行为（如“下午才开始工作”）。',
+    '- items[]：当日有动态的顶层事项（自身无动态但子项有动态的主项作为上下文出现）。主项 → subitems 两级为主，存在第三层时在 subitems 内嵌 children。',
+    '  - title：标题；status：当日末态，取值 todo（未开始）/ doing（进行中）/ waiting（等待外部，等待对象见 waiting_on）/ done（已完成）/ dropped（已放弃）。',
+    '    ★ status 字段是事实的唯一来源：不得根据备注措辞（如“还差…”“搞定”）推翻、改写或补猜状态。',
+    '  - notes[]：当日备注（{t: HH:MM, text: 原文逐字}），是过程记录，措辞不改变 status 的事实。',
+    '  - files[]：当日添加的节点产物文件（{t: HH:MM, name: 文件名}），属于当日实际产出的依据。',
+    '  - planned_subitems：立项时一并规划的子项标题——只是计划，绝不代表已经做了。',
+    '  - created_today：当日新建（各层级均适用，同样只是计划起点）；due_at：截止日期；refs：引用短名（如有）。',
+    '  - notes_truncated / items_truncated：因超长省略了部分备注或事项的标记，被省略不代表未发生，不要据此推断当天只做了一部分。',
+    '- 快照未出现的事项当日无动态；删除的节点不进入快照。',
   ];
 }
-/* 模式一默认指令尾：三段式输出结构 + "新建≠完成"铁律 */
+/* 模式一默认指令尾：三段式输出结构 + "status 是唯一事实来源"铁律 */
 const SUM_PROMPT_DEFAULT = [
   '请用中文按以下固定结构输出总结（正文直接以【当日主线】开头；某段没有内容就整段省略，不要写「无」凑数）：',
   '【当日主线】一句话概括当天工作主线。',
-  '【已完成 / 进展】实际完成的事项与取得的进展——仅限有「标记完成」事件或有明确产出记录的，每条一行以 - 开头。',
-  '【待完成 / 跟进】尚未完成、需要后续跟进的事项——当天新建的计划、进行中的工作、遗留问题，每条一行以 - 开头。',
-  '严禁把「新建待办」或「调整属性」表述为「完成了某事」：一项工作只有存在对应的「标记完成」事件才算完成；只有计划没有完成记录的事项，只能放在【待完成 / 跟进】段。',
-  '不要复述动态原文，不要客套话。',
+  '【已完成 / 进展】实际完成的事项与取得的进展——仅限快照中 status=done 的节点或有明确产出（节点产物/关键备注）的进展，每条一行以 - 开头。',
+  '【待完成 / 跟进】尚未完成、需要后续跟进的事项——status 为 todo/doing/waiting 的节点（含当日新建的计划），每条一行以 - 开头。',
+  '严禁把「新建待办」「planned_subitems」或「调整属性」表述为「完成了某事」：一项工作只有 status=done 才算完成；waiting 表示在等外部结果，不算完成。',
+  '不要复述快照原文，不要客套话。',
 ];
 /* 模式二示例模板 */
 const SUM_PROMPT_TPL_EXAMPLE = [
-  '你是我的工作助理。以下是 {日期} 我在待办应用「迹序」里的全部动态：',
+  '你是我的工作助理。以下是 {日期} 我在待办应用「迹序」里当日工作记录的 JSON 快照：',
   '{记录}',
-  '注意：其中「分项动态」表示新建/删除子待办，只是计划而非完成；只有「标记完成」才算做完；「标记放弃」是决定不做。',
+  '注意：status 字段是事实唯一来源（done=已完成、waiting=等待外部、todo/doing=未完成）；planned_subitems 与 created_today 只是计划而非完成；notes 是过程备注，措辞不改变状态。',
   '请用中文输出三段：【主线】【已完成】【待跟进】，每条以 - 开头，不复述原文、不客套。',
 ].join('\n');
 /* 提示词组装。settings.sumPrompt 两种形态：
    对象 { mode: 'tail'|'tpl', tail, tpl }（两模式草稿各自保留）；字符串为旧格式兼容（含 {记录} 视为模板）。
-   模式一（tail）：固定段 + 当天动态 + 指令尾（空 = 默认三段式）；
-   模式二（tpl）：用户全文即完整提示词，{记录}/{日期} 占位替换，应用不附加任何内容 */
-function buildSumPrompt(day, lines) {
+   模式一（tail）：固定段 + 当日快照 JSON + 指令尾（空 = 默认三段式）；
+   模式二（tpl）：用户全文即完整提示词，{记录}＝快照 JSON 序列化、{日期} 占位替换，应用不附加任何内容 */
+function buildSumPrompt(day, record) {
   const sp = App.state.settings.sumPrompt;
   const cfg = typeof sp === 'string'
     ? (sp.includes('{记录}') ? { mode: 'tpl', tpl: sp } : { mode: 'tail', tail: sp })
     : (sp && typeof sp === 'object' ? sp : {});
   const tpl = (cfg.tpl || '').trim(), tail = (cfg.tail || '').trim();
   if (cfg.mode === 'tpl' && tpl) {
-    return tpl.replace(/\{记录\}/g, lines.join('\n')).replace(/\{日期\}/g, day);
+    // 第二个参数传函数，防止备注里的 $&、$'、$` 被 String.replace 当作特殊替换符插坏 JSON
+    return tpl.replace(/\{记录\}/g, () => record).replace(/\{日期\}/g, () => day);
   }
-  return [...sumPromptFixedLines(day), '', ...lines, '', tail || SUM_PROMPT_DEFAULT.join('\n')].join('\n');
+  return [...sumPromptFixedLines(day), '', record, '', tail || SUM_PROMPT_DEFAULT.join('\n')].join('\n');
 }
 function llmCfg() {
   // 配置统一由主进程 llm:detect 给出：手动 settings.json 优先，其次 CC-Switch / Claude Code
@@ -1068,23 +1328,24 @@ async function generateSummary(day, force = false) {
   }
   const cfg = llmCfg();
   if (!cfg) { App._sumState = { day, status: 'noconf' }; rerender(); return; }
-  const items = digestItems(day, true);
-  if (!items.length) { App._sumState = { day, status: 'empty' }; rerender(); return; }
+  if (!dayEvents(day).length) { App._sumState = { day, status: 'empty' }; rerender(); return; }
   App._sumState = { day, status: 'loading' };
   rerender();
-  const lines = items.slice(0, 300).map((it) => {
-    const d = new Date(it.ev.ts);
-    const cat = (TL_CATS.find((c) => c.key === evCat(it.ev.type)) || {}).label || it.ev.type;
-    const body = it.ev.type === 'attachment' ? `添加节点产物 ${(it.ev.file && it.ev.file.name) || ''}` : (it.ev.text || '');
-    return `${pad2(d.getHours())}:${pad2(d.getMinutes())} [${cat}] ${it.path.join(' › ')}：${body}`;
-  });
-  let prompt = buildSumPrompt(day, lines);
-  if (prompt.length > 24000) prompt = prompt.slice(0, 24000) + '\n…（内容过长已截断）';
+  // §4 契约：快照 JSON 是 LLM 唯一输入（状态字段为事实唯一来源）；超长按粒度裁减（不硬切字符串，保证 JSON 与提示词指令完整）
+  const snap = Core.buildSnapshot(App.state, day);
+  const record = Core.fitSnapshotJson(snap, (rec) => buildSumPrompt(day, rec), Core.CONFIG.SUM_TRUNCATE);
+  const prompt = buildSumPrompt(day, record);
   let r;
-  try { r = await window.api.llmSummarize({ base: cfg.base, key: cfg.key || '', model: cfg.model, prompt }); }
+  try { r = await window.api.llmSummarize({ prompt }); }
   catch (e) { r = { error: e.message || String(e) }; }
   if (r && r.text) {
-    await window.api.summaryWrite(day, r.text).catch(() => {}); // 先落盘再更新内存，保证文件为准
+    // summary:write 失败时返回 false 而非抛异常，必须检查返回值，写盘失败不能当成已保存
+    const ok = await window.api.summaryWrite(day, r.text).catch(() => false);
+    if (ok === false) {
+      App._sumState = { day, status: 'error', msg: '总结已生成，但写入本地文件失败（请检查 summaries 目录权限）' };
+      rerender();
+      return;
+    }
     App.sums[day] = r.text;
     App._sumState = null;
     App._sumEdit = null; // 重新生成的内容直接展示，退出编辑态
@@ -1134,12 +1395,14 @@ function summaryBoxHtml(hasEvents) {
 }
 
 /* 模型 API 配置弹层：锚定触发按钮（默认自上方弹出、右缘对齐，空间不足自动翻下方） */
-let _llmKeyHandler = null;
-function openLLMPop(trigger) {
+let _llmKeyHandler = null, _llmAnchorTrigger = null;
+async function openLLMPop(trigger) {
+  const manual = await window.api.llmGetManualConfig().catch(() => null);
   let pop = document.getElementById('llm-pop');
   if (!pop) { pop = document.createElement('div'); pop.id = 'llm-pop'; document.body.appendChild(pop); }
   const det = App._ccLLM;
-  const v = (k) => (det ? det[k] : '') || '';
+  // Key 只预填手动 settings.json 里的值；自动检测（CC-Switch/Claude Code）的 Key 不进入页面
+  const v = (k) => (manual && manual[k]) || (k !== 'key' && det ? det[k] : '') || '';
   // 归一化总结提示词配置：对象（{ mode, tail, tpl }）为现行格式；字符串为旧格式兼容（含 {记录} 视为模板）
   const spRaw = App.state.settings.sumPrompt;
   const cfg = typeof spRaw === 'string'
@@ -1151,7 +1414,7 @@ function openLLMPop(trigger) {
       ? `当前使用 <b>${esc(det.source)}</b> 的配置（${esc(det.model || det.base)}）。保存后写入本应用的 <b>settings.json</b>（与 Claude Code 配置同构）并优先生效；全部清空保存则删除该文件、恢复自动检测。`
       : '未检测到 CC-Switch / Claude Code 配置，可填写任意 Anthropic 兼容接口（保存到本应用的 settings.json，data.json 不含 API Key）。'}</div>
     <label>接口地址 Base URL<input id="llm-base" type="text" placeholder="https://… " value="${esc(v('base'))}"></label>
-    <label>API Key<input id="llm-key" type="password" placeholder="sk-…" value="${esc(v('key'))}"></label>
+    <label>API Key<input id="llm-key" type="password" placeholder="${esc(manual ? 'sk-…' : (det ? '自动检测生效中，留空则不修改 API 配置' : 'sk-…'))}" value="${esc(v('key'))}"></label>
     <label>模型<input id="llm-model" type="text" placeholder="如 glm-5.3" value="${esc(v('model'))}"></label>
     <label>总结提示词</label>
     <div class="dg-seg sum-pmode">
@@ -1164,7 +1427,7 @@ function openLLMPop(trigger) {
       <textarea id="llm-sum-tail" placeholder="自定义输出要求，追加在动态记录之后；留空使用内置默认三段式（当日主线 / 已完成·进展 / 待完成·跟进）">${esc(cfg.tail || '')}</textarea>
     </div>
     <div class="sum-pane hidden" data-pane="tpl">
-      <div class="sum-note">你的全文即完整提示词：{记录}＝当天全部动态、{日期}＝日期。应用不再附加分类语义等任何说明（如「新建分项只是计划、非完成」），需要请自行写明。</div>
+      <div class="sum-note">你的全文即完整提示词：{记录}＝当天快照 JSON 序列化、{日期}＝日期。应用不再附加 schema 与分类语义等任何说明（如「planned_subitems 只是计划、status 是事实唯一来源」），需要请自行写明。</div>
       <textarea id="llm-sum-tpl" placeholder="提示词全文，可点击下方「填入示例」参考">${esc(cfg.tpl || '')}</textarea>
     </div>
     <div class="llm-prompt-bar">
@@ -1176,18 +1439,7 @@ function openLLMPop(trigger) {
       <button class="cf-btn" id="llm-cancel">取消</button>
     </div>`;
   pop.classList.remove('hidden');
-  // 锚定定位：参照触发按钮，优先上方弹出（触发器贴近视口底部），右缘对齐并夹在视口内
-  if (trigger && trigger.getBoundingClientRect) {
-    const r = trigger.getBoundingClientRect();
-    const gap = 8, w = pop.offsetWidth, h = pop.offsetHeight;
-    let top;
-    if (r.top - h - gap >= 8) top = r.top - h - gap;               // 上方空间足够 → 上弹
-    else if (r.bottom + h + gap <= innerHeight - 8) top = r.bottom + gap; // 否则下方
-    else top = Math.max(8, r.top - h - gap);                       // 都紧张 → 贴上方
-    const left = Math.min(Math.max(8, r.right - w), innerWidth - w - 8);
-    pop.style.left = left + 'px';
-    pop.style.top = top + 'px';
-  }
+  _llmAnchorTrigger = trigger || null;
   if (_llmKeyHandler) document.removeEventListener('keydown', _llmKeyHandler);
   _llmKeyHandler = (e) => { if (e.key === 'Escape') closeLLMPop(); };
   document.addEventListener('keydown', _llmKeyHandler);
@@ -1199,10 +1451,14 @@ function openLLMPop(trigger) {
       key: pop.querySelector('#llm-key').value.trim(),
       model: pop.querySelector('#llm-model').value.trim(),
     };
-    if ((nv.base && nv.key) || (!nv.base && !nv.key)) { // 成对填写 / 成对清空（清空 = 恢复自动检测）
-      const r = await window.api.llmWriteConfig(nv.base, nv.key, nv.model).catch((e) => ({ error: e.message || String(e) }));
-      if (!r || r.error) { toast('保存失败：' + ((r && r.error) || '未知错误')); return; }
-      App._ccLLM = await window.api.llmDetect().catch(() => null); // 立即生效
+    // 自动检测配置（无手动 settings.json）下 Key 留空：视为“不改 API 配置”（如只改了总结提示词），跳过 API 写入
+    const keepAuto = !manual && !nv.key;
+    if (keepAuto || (nv.base && nv.key) || (!nv.base && !nv.key)) {
+      if (!keepAuto) {
+        const r = await window.api.llmWriteConfig(nv.base, nv.key, nv.model).catch((e) => ({ error: e.message || String(e) }));
+        if (!r || r.error) { toast('保存失败：' + ((r && r.error) || '未知错误')); return; }
+        App._ccLLM = await window.api.llmDetect().catch(() => null); // 立即生效
+      }
       // 总结提示词：随 data.json 保存（偏好，非密钥）；两模式草稿各自保留，都为空 = 用内置默认
       const tail = pop.querySelector('#llm-sum-tail').value.replace(/\s+$/, '');
       const tpl = pop.querySelector('#llm-sum-tpl').value.replace(/\s+$/, '');
@@ -1210,7 +1466,7 @@ function openLLMPop(trigger) {
       save();
       closeLLMPop();
       if (App.view === 'digest') { App._sumTried.delete(App.digestDate); renderDigest(); }
-      toast(nv.base ? '已保存到 settings.json' : '已恢复自动检测');
+      toast(keepAuto ? '提示词已保存（沿用自动检测的 API 配置）' : (nv.base ? '已保存到 settings.json' : '已恢复自动检测'));
     } else {
       toast('Base URL 与 API Key 需同时填写（或同时清空）');
     }
@@ -1224,9 +1480,11 @@ function openLLMPop(trigger) {
     pop.querySelectorAll('.sum-pmode button').forEach((b) => b.classList.toggle('on', b.dataset.pmode === mode));
     pop.querySelectorAll('.sum-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== mode));
     pop.querySelector('#llm-prompt-fill').textContent = mode === 'tail' ? '填入默认' : '填入示例';
+    if (_llmAnchorTrigger) positionLLMPop(pop, _llmAnchorTrigger); // 切换模式改变高度时保持紧贴按钮
   };
   pop.querySelectorAll('.sum-pmode button').forEach((b) => { b.onclick = () => setSumMode(b.dataset.pmode); });
   setSumMode(cfg.mode === 'tpl' ? 'tpl' : 'tail');
+  positionLLMPop(pop, _llmAnchorTrigger); // 模式面板确定后再量最终高度定位，保证紧贴触发按钮
   pop.querySelector('#llm-prompt-fill').onclick = () => {
     const active = pop.querySelector('.sum-pane:not(.hidden) textarea');
     if (active) active.value = active.id === 'llm-sum-tail' ? SUM_PROMPT_DEFAULT.join('\n') : SUM_PROMPT_TPL_EXAMPLE;
@@ -1241,6 +1499,45 @@ function closeLLMPop() {
   const p = document.getElementById('llm-pop');
   if (p) p.classList.add('hidden');
   if (_llmKeyHandler) { document.removeEventListener('keydown', _llmKeyHandler); _llmKeyHandler = null; }
+}
+
+// 锚定弹层定位：保证不遮挡触发按钮，并选离按钮最近的一侧（上/左/下/右）放置，附小三角指向按钮
+function positionLLMPop(pop, trigger) {
+  if (!trigger || !trigger.getBoundingClientRect) { pop.style.left = '0px'; pop.style.top = '0px'; return; }
+  const r = trigger.getBoundingClientRect();
+  const gap = 8, pad = 8, w = pop.offsetWidth, h = pop.offsetHeight;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, Math.max(lo, hi)));
+  const overlapArea = (l, t) => {
+    const ow = Math.max(0, Math.min(l + w, r.right) - Math.max(l, r.left));
+    const oh = Math.max(0, Math.min(t + h, r.bottom) - Math.max(t, r.top));
+    return ow * oh;
+  };
+  // 四个候选方位（弹层与按钮之间始终留 gap，坐标夹在视口内）
+  const candidates = [
+    { side: 'top', left: r.right - w, top: r.top - h - gap },
+    { side: 'left', left: r.left - w - gap, top: Math.min(r.bottom - h, r.top + r.height / 2 - h / 2) },
+    { side: 'bottom', left: r.right - w, top: r.bottom + gap },
+    { side: 'right', left: r.right + gap, top: r.top + r.height / 2 - h / 2 },
+  ].map((c) => ({ ...c, left: clamp(c.left, pad, innerWidth - w - pad), top: clamp(c.top, pad, innerHeight - h - pad) }));
+
+  // 按优先级取第一个：不与按钮重叠，且弹层有一侧贴近按钮（间距 <= 40px）
+  const prox = (c) => Math.max(0, Math.max(r.left - (c.left + w), c.left - r.right)) + Math.max(0, Math.max(r.top - (c.top + h), c.top - r.bottom));
+  let pick = candidates.find((c) => overlapArea(c.left, c.top) === 0 && prox(c) <= 40)
+    || candidates.slice().sort((a, b) => (overlapArea(a.left, a.top) - overlapArea(b.left, b.top)) || (prox(a) - prox(b)))[0];
+
+  pop.style.left = Math.round(pick.left) + 'px';
+  pop.style.top = Math.round(pick.top) + 'px';
+
+  // 小三角指向按钮中心
+  let ar = pop.querySelector('.llm-arrow');
+  if (!ar) { ar = document.createElement('div'); ar.className = 'llm-arrow'; pop.appendChild(ar); }
+  ar.className = 'llm-arrow ' + (pick.side === 'top' ? 'bottom' : pick.side === 'bottom' ? 'top' : pick.side === 'left' ? 'right' : 'left');
+  const cx = r.left + r.width / 2 - pick.left, cy = r.top + r.height / 2 - pick.top;
+  ar.style.left = ar.style.top = ar.style.right = ar.style.bottom = '';
+  if (pick.side === 'top') { ar.style.left = Math.round(clamp(cx, 14, w - 26)) + 'px'; ar.style.bottom = '-12px'; }
+  else if (pick.side === 'bottom') { ar.style.left = Math.round(clamp(cx, 14, w - 26)) + 'px'; ar.style.top = '-12px'; }
+  else if (pick.side === 'left') { ar.style.top = Math.round(clamp(cy, 14, h - 26)) + 'px'; ar.style.right = '-12px'; }
+  else { ar.style.top = Math.round(clamp(cy, 14, h - 26)) + 'px'; ar.style.left = '-12px'; }
 }
 
 /* 保存手动编辑的总结：写回 md 文件（文件为准），再更新内存并退出编辑态 */
@@ -1266,7 +1563,11 @@ function bindDigest() {
     const a = sb.dataset.sum;
     if (a === 'fold') { App._sumFold = !App._sumFold; renderDigest(); }
     else if (a === 'gen') { App._sumTried.add(App.digestDate); generateSummary(App.digestDate, true); }
-    else if (a === 'cfg') openLLMPop(sb);
+    else if (a === 'cfg') {
+      const p = document.getElementById('llm-pop');
+      if (p && !p.classList.contains('hidden')) closeLLMPop(); // 再次点击 ⚙ 收起弹层
+      else openLLMPop(sb).catch((err) => toast('打开配置失败：' + ((err && err.message) || err)));
+    }
     else if (a === 'file') window.api.summaryReveal(App.digestDate).catch(() => {});
     else if (a === 'edit') { App._sumEdit = App.digestDate; renderDigest(); setTimeout(() => { const ta = document.querySelector('#dg-sum-wrap .dg-sum-ta'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }); }
     else if (a === 'edit-save') saveSumEdit(App.digestDate);
@@ -1432,6 +1733,7 @@ function bindEvents() {
   document.getElementById('task-list').addEventListener('keydown', (e) => {
     if (e.target.id !== 'child-input') return;
     if (e.key === 'Enter') {
+      if (e.isComposing || e.keyCode === 229) return; // 输入法选词回车不提交分项
       e.preventDefault();
       const parentId = e.target.dataset.parent;
       const v = e.target.value.trim();
@@ -1475,7 +1777,7 @@ function bindEvents() {
   });
   document.getElementById('qa-btn').addEventListener('click', qaAdd);
   qaTitle.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); qaAdd(); }
+    if (e.key === 'Enter') { if (e.isComposing || e.keyCode === 229) return; e.preventDefault(); qaAdd(); }
     else if (e.key === 'Escape') closeFab();
   });
   document.addEventListener('click', (e) => {
@@ -1509,25 +1811,21 @@ function migrateV1(data) {
   return { v: 2, roots };
 }
 
-/* 旧版备注字段 → 时间轴备注节点；旧版“更新备注”占位事件改类型 */
-function migrateLegacyNotes(roots) {
-  function walk(n) {
-    n.children = n.children || [];
-    for (const ev of n.events) {
-      if (ev.type === 'note' && ev.text === '更新备注') { ev.type = 'update'; ev.text = '更新了备注（旧版记录）'; }
-    }
-    if (n.note) {
-      n.events.push({ id: uid(), ts: n.updatedAt || Date.now(), type: 'note', text: n.note, file: null });
-      n.note = '';
-    }
-    n.children.forEach(walk);
-  }
-  roots.forEach(walk);
-}
+/* 旧版备注字段迁移已并入 Core.migrateData（旧 note 事件/字段 → note.added，「更新备注」占位 → attr.echo） */
 
 window.addEventListener('load', async () => {
-  const data = await window.api.loadData();
-  App.state = (data && Array.isArray(data.roots)) ? data : migrateV1(data || {});
+  let data = await window.api.loadData();
+  if (!data || !Array.isArray(data.roots)) data = migrateV1(data || {}); // 极旧 v1 → v2 树形
+  if (data.v !== 3 || !Array.isArray(data.eventLog)) {
+    // M1 一次性迁移（§5，纯函数 + 幂等可重跑）：迁移前写一次性备份 data.json.pre-migrate.bak（已存在则跳过）
+    await window.api.backupPreMigrate().catch(() => {});
+    const { data: migrated, warnings } = Core.migrateData(data);
+    data = migrated;
+    if (warnings.length) console.warn('[迹序] 数据迁移警告：\n' + warnings.join('\n'));
+    App.state = data;
+    window.api.saveData(App.state); // 迁移结果立即落盘（不走防抖，避免启动即退出时丢失）
+  } else App.state = data;
+  if (!Array.isArray(App.state.eventLog)) App.state.eventLog = [];
   if (!Array.isArray(App.state.pinboard)) App.state.pinboard = [];
   for (const p of App.state.pinboard) {
   p.color = Math.max(0, Math.min(5, p.color | 0)); // 便签纸色（5=默认灰）
@@ -1536,9 +1834,7 @@ window.addEventListener('load', async () => {
     if (!p.size) p.size = 'l';
   }
 }
-  (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; n.aborted = !!n.aborted; n.abortedAt = n.abortedAt || null;
-    if (n.events && n.events.some((e) => e.type === 'tag')) n.events = n.events.filter((e) => e.type !== 'tag'); // 标签增删不再记录：清掉历史遗留
-    normTags(n.children); } })(App.state.roots);
+  (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; normTags(n.children || []); } })(App.state.roots);
   if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
   if (!App.state.settings.pinGrayDef) { // 一次性：默认纸色由主题纸色改为灰，历史便签跟随
@@ -1561,29 +1857,12 @@ window.addEventListener('load', async () => {
   }
   if (App.state.settings.llm) { delete App.state.settings.llm; save(); } // 旧版遗留的 LLM 配置已独立为 settings.json
   if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
-  migrateLegacyNotes(App.state.roots);
-  (function stripMoveEvents(list) { // 调整顺序不再记入时间轴，顺带清掉历史遗留
-    for (const n of list) {
-      n.events = (n.events || []).filter((ev) => ev.type !== 'move');
-      stripMoveEvents(n.children || []);
-    }
-  })(App.state.roots);
   if (!App.digestDate) App.digestDate = todayStr();
   buildIndex();
   Theme.applyById(App.state.settings.theme); Theme.init();
-  bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); bindPaste(); refresh();
-  // 启动清扫孤儿附件：删除不再被任何便签 / 时间轴（含归档）引用的残留文件
-  (() => {
-    const keep = new Set();
-    for (const p of App.state.pinboard) if (p.file && p.file.storedName) keep.add(p.file.storedName);
-    (function walk(list) {
-      for (const n of list) {
-        (n.events || []).forEach((ev) => { if (ev.file && ev.file.storedName) keep.add(ev.file.storedName); });
-        walk(n.children || []);
-      }
-    })(App.state.roots);
-    window.api.sweepAttachments([...keep]).then((n) => { if (n > 0) toast(`已清理 ${n} 个失效附件文件`); }).catch(() => {});
-  })();
+  bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); bindPaste(); bindBackupUI(); refresh();
+  // 2026-12-24 事故整改：取消启动自动清扫。历史上此处自动删除曾在迁移改造中因保留名单缺陷
+  // 误删全部附件文件；磁盘文件的删除此后只发生在用户显式动作（删便签/删产物/删子树）中。
 
   // 自动检测 CC-Switch / Claude Code 的模型配置（用户未手动配置时使用）
   window.api.llmDetect().then((d) => {
@@ -1599,7 +1878,7 @@ window.addEventListener('load', async () => {
     if (t === App._todayMark) return;
     const yest = shiftDay(App._todayMark, -1);
     App._todayMark = t;
-    if (App.sums[yest] == null && digestItems(yest, true).length) {
+    if (App.sums[yest] == null && dayEvents(yest).length) {
       App._sumTried.add(yest);
       generateSummary(yest);
     }
