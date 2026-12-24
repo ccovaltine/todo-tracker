@@ -68,11 +68,18 @@ Detail.render = function (node) {
         <input id="d-tag-add" type="text" placeholder="添加标签" maxlength="12">
       </div>
       <div class="d-actions">
-        <button class="btn primary" id="d-complete">${node.status === 'done' ? '↩ 恢复进行中' : '✓ 标记完成'}</button>
-        <button class="btn" id="d-abort" title="未完成但无需再做，留痕可恢复">${node.status === 'dropped' ? '↩ 撤销放弃' : '⊘ 标记放弃'}</button>
+        ${(() => {
+          const archLock = App.view === 'archived' || isInArchivedTree(node);
+          const lockAttr = archLock ? ' disabled' : '';
+          const lockTip = archLock ? ' title="已归档事项不能修改完成状态，请先移出归档"' : '';
+          const unfin = !node.archived ? unfinishedDescendants(node).length : 0;
+          const archTip = !node.archived && unfin ? ` title="还有 ${unfin} 个分项未完成，全部完成或放弃后才能归档"` : '';
+          return `<button class="btn primary" id="d-complete"${lockAttr}${lockTip}>${node.status === 'done' ? '↩ 恢复进行中' : '✓ 标记完成'}</button>
+        <button class="btn" id="d-abort" title="${archLock ? '已归档事项不能修改状态，请先移出归档' : '未完成但无需再做，留痕可恢复'}"${lockAttr}>${node.status === 'dropped' ? '↩ 撤销放弃' : '⊘ 标记放弃'}</button>
         ${node.archived
           ? '<button class="btn warn" id="d-archive">↩ 移出归档</button>'
-          : node.parentId ? '' : '<button class="btn" id="d-archive">▤ 归档</button>'}
+          : node.parentId ? '' : `<button class="btn" id="d-archive"${archTip}>▤ 归档</button>`}`;
+        })()}
         ${node.children.length ? `<span class="kids-done">分项 ${doneKids}/${node.children.length}</span>` : ''}
         <button class="btn danger" id="d-del" style="margin-left:auto">删除</button>
       </div>

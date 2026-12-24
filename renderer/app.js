@@ -305,10 +305,12 @@ function onSaveFail(err) {
 function saveNow() { // 立即落盘（物理删除附件文件等不可撤销动作后调用，避免先删文件后落盘的窗口期）
   clearTimeout(App._saveTimer);
   App._saveTimer = null;
+  App._noteTextCache = null;
   if (App._restoring) return Promise.resolve(false);
   return Promise.resolve(window.api.saveData(App.state)).catch(onSaveFail);
 }
 function save() {
+  App._noteTextCache = null;
   if (App._restoring) return;
   clearTimeout(App._saveTimer);
   App._saveTimer = setTimeout(() => { App._saveTimer = null; if (!App._restoring) window.api.saveData(App.state).catch(onSaveFail); }, 250);
@@ -389,6 +391,20 @@ function isDescendant(ancId, id) {
   return false;
 }
 function siblingArr(parent) { return parent ? parent.children : App.state.roots; }
+/* 节点自身或祖先链上是否存在已归档主项（归档只标主项，子项需要按祖先判定归档约束） */
+function isInArchivedTree(n) {
+  if (!n) return false;
+  if (n.archived) return true;
+  let e = App.index.get(n.id);
+  while (e && e.parent) { if (e.parent.archived) return true; e = App.index.get(e.parent.id); }
+  return false;
+}
+/* 非终态（非 done/dropped）后代列表：用于「有未完成子项不能归档」判定 */
+function unfinishedDescendants(n) {
+  const out = [];
+  (function walk(list) { for (const c of list || []) { if (!Core.isTerminal(c.status)) out.push(c); walk(c.children); } })(n.children || []);
+  return out;
+}
 
 /* 拖拽移动：mode = into | before | after */
 function moveNode(dragId, targetId, mode) {
@@ -462,6 +478,7 @@ function createChild(parentId, title) {
 
 function toggleComplete(id) {
   const t = getTask(id); if (!t) return;
+  if (App.view === 'archived' || isInArchivedTree(t)) { toast('已归档的事项不能修改完成状态，请先移出归档'); return; }
   changeStatus(t, t.status === 'done' ? 'doing' : 'done', 'manual');
   save(); refresh(); Detail.render(t);
 }
@@ -469,21 +486,28 @@ function toggleComplete(id) {
 /* 放弃：未完成但综合考虑后无需再做，留痕可恢复（与完成互斥） */
 function toggleAbort(id) {
   const t = getTask(id); if (!t) return;
+  if (App.view === 'archived' || isInArchivedTree(t)) { toast('已归档的事项不能修改状态，请先移出归档'); return; }
   changeStatus(t, t.status === 'dropped' ? 'doing' : 'dropped', 'manual');
   save(); refresh(); Detail.render(t);
   toast(t.status === 'dropped' ? '已标记放弃（留痕，可随时恢复）' : '已恢复进行中');
 }
 
-/* 归档位翻转（archived 与工作流状态正交，spec §2.1）；仅主项可归档 */
+/* 归档位翻转（archived 与工作流状态正交，spec §2.1）；仅主项可归档，且全部分项须已达终态（完成/放弃） */
 function setArchive(id, arch) {
   const t = getTask(id); if (!t) return;
   if (arch && t.parentId) { toast('仅主项可归档（归档主项会连同其全部分项）'); return; }
+  const unfinished = arch ? unfinishedDescendants(t) : [];
+  if (arch && unfinished.length) {
+    toast(`还有 ${unfinished.length} 个分项未完成，全部完成或放弃后才能归档`);
+    return;
+  }
   const apply = () => {
+    if (arch && unfinishedDescendants(t).length) { toast('分项状态已变化，请确认全部完成后再归档'); return; }
     t.archived = arch;
     t.archivedAt = arch ? Date.now() : null;
     logEvent('archived.changed', t.id, null, { to: arch, ...(arch && countDesc(t) ? { with_descendants: true } : {}) });
     save(); refresh(); Detail.render(t);
-    toast(arch ? '已归档' : '已恢复进行中');
+    toast(arch ? '已归档' : '已移出归档');
   };
   if (arch && t.status !== 'done') {
     uiConfirm(`「${t.title}」尚未标记完成，确定要归档吗？`, { okText: '归档' }).then((ok) => { if (ok) apply(); });
@@ -577,13 +601,27 @@ function nodeMatches(n) {
   if (App.pFilter !== '' && String(n.priority) !== App.pFilter) return false;
   if (App.hlOnly && !n.highlight) return false;
   if (App.search) {
+    if (!App._noteTextCache) {
+      App._noteTextCache = new Map();
+      for (const e of App.state.eventLog || []) {
+        if (e.type !== 'note.added' || e.hidden || !e.payload || !e.payload.text) continue;
+        const prev = App._noteTextCache.get(e.node_id);
+        App._noteTextCache.set(e.node_id, prev ? prev + '\n' + e.payload.text : e.payload.text);
+      }
+    }
     const q = App.search.toLowerCase();
-    const hay = (n.title + ' ' + n.note).toLowerCase();
+    const hay = (n.title + '\n' + (n.note || '') + '\n' + (App._noteTextCache.get(n.id) || '') + '\n' + (n.tags || []).join(' ')).toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
 }
 function subtreeHasMatch(n) { return nodeMatches(n) || n.children.some(subtreeHasMatch); }
+/* 今日视图专用匹配：只把「当前在今日树里实际会显示出来的节点」算作匹配。
+   避免几天前已完成、不在今日显示的旧子项含关键词，导致只剩一个空壳主项出现在结果里 */
+function todaySearchMatch(n) {
+  return (todayShow(n) && nodeMatches(n))
+    || n.children.some((c) => !c.archived && todayShow(c) && todaySearchMatch(c));
+}
 /* ---------- 今日视图：默认所有未完成事项，可用「今日不做」移出 ---------- */
 function computeTodayFlags() {
   App._todayAncSkip = new Map(); // id -> 祖先链上是否有“今日不做”标记
@@ -620,7 +658,7 @@ function visibleKids(n) {
   return n.children.filter((c) => {
     if (c.archived) return false;
     if (App.view === 'archived') return true;
-    if (App.view === 'today') return todayShow(c) && (noFilter() || subtreeHasMatch(c));
+    if (App.view === 'today') return todayShow(c) && (noFilter() || todaySearchMatch(c));
     return noFilter() || subtreeHasMatch(c);
   });
 }
@@ -630,13 +668,13 @@ function visibleRoots() {
     const out = [];
     (function walk(list) { for (const n of list) { if (n.archived) out.push(n); else walk(n.children); } })(App.state.roots);
     const base = App.tagFilter.archived ? out.filter((n) => subtreeHasTag(n, App.tagFilter.archived)) : out;
-    return noFilter() ? base : base.filter(nodeMatches);
+    return noFilter() ? base : base.filter(subtreeHasMatch);
   }
   const tag = viewTag(); // 标签筛选与搜索/优先级/高亮可叠加（今日视图再叠加今日集合）
   return App.state.roots.filter((r) => {
     if (r.archived) return false;
     if (tag && !subtreeHasTag(r, tag)) return false;
-    if (App.view === 'today') return todayShow(r) && (noFilter() || subtreeHasMatch(r));
+    if (App.view === 'today') return todayShow(r) && (noFilter() || todaySearchMatch(r));
     return noFilter() || subtreeHasMatch(r);
   });
 }
@@ -680,6 +718,8 @@ function rowHtml(n, level) {
   const atts = nEvs.filter((e) => e.type === 'attachment.added' && !e.payload.gone).length;
   const hasNote = nEvs.some((e) => e.type === 'note.added');
   const sub = n.parentId ? `<span class="t-lvl">L${level}</span>` : '';
+  const archLock = App.view === 'archived' || isInArchivedTree(n);
+  const tickTitle = archLock ? '已归档（移出归档后才能修改完成状态）' : (n.status === 'dropped' ? '已放弃 · 点击标记完成' : '完成/恢复');
   const acts = [];
   if (level < 3 && App.view !== 'archived') acts.push(`<button class="t-ico" data-act="addchild" data-id="${n.id}" title="添加分项">＋</button>`);
   if (App.view === 'archived') acts.push(`<button class="t-ico" data-act="restore" data-id="${n.id}" title="移出归档">↩</button>`);
@@ -688,7 +728,7 @@ function rowHtml(n, level) {
   <div class="task p${n.priority} lvl${level} ${n.status === 'done' ? 'done' : ''} ${n.status === 'dropped' ? 'aborted' : ''} ${n.highlight ? 'hl' : ''} ${App.selectedId === n.id ? 'sel' : ''}"
        data-id="${n.id}" draggable="true" style="--ind:${(level - 1) * 22}px">
     ${kids.length ? `<button class="caret ${collapsed ? '' : 'open'}" data-act="fold" data-id="${n.id}">▸</button>` : '<span class="caret none"></span>'}
-    <button class="tick ${n.status === 'done' ? 'ok' : ''} ${n.status === 'dropped' ? 'abort' : ''}" data-act="tick" data-id="${n.id}" title="${n.status === 'dropped' ? '已放弃 · 点击标记完成' : '完成/恢复'}">${n.status === 'done' ? '✓' : (n.status === 'dropped' ? '⊘' : '')}</button>
+    <button class="tick ${n.status === 'done' ? 'ok' : ''} ${n.status === 'dropped' ? 'abort' : ''}" ${archLock ? 'disabled' : `data-act="tick" data-id="${n.id}"`} title="${tickTitle}">${n.status === 'done' ? '✓' : (n.status === 'dropped' ? '⊘' : '')}</button>
     <div class="t-main" data-act="open" data-id="${n.id}">
       <div class="t-title"><span class="t-title-text">${esc(n.title)}</span>${(n.tags || []).length ? `<span class="t-tags" title="${esc(n.tags.join('、'))}">${n.tags.map((t) => `<i>${esc(t)}</i>`).join('')}</span>` : ''}</div>
       <div class="t-meta">${sub}${prog}${dueBadge(n)}
@@ -1248,6 +1288,8 @@ function renderDigest() {
   const wrap = document.getElementById('dg-sum-wrap');
   wrap.innerHTML = summaryBoxHtml(all.length > 0);
   wrap.classList.toggle('hidden', !wrap.innerHTML); // 无动态的日子不显示悬浮框
+  const llmPop = document.getElementById('llm-pop');
+  if (llmPop && !llmPop.classList.contains('hidden')) positionLLMPop(llmPop, null); // 重绘后把弹层重新贴回最新的 ⚙ 按钮（按钮消失则收起）
   // 已结束的日期：首次查看且尚无总结 → 后台自动生成一次
   if (all.length && App.digestDate < today && App.sums[App.digestDate] == null
       && !App._sumTried.has(App.digestDate)) {
@@ -1503,7 +1545,12 @@ function closeLLMPop() {
 
 // 锚定弹层定位：保证不遮挡触发按钮，并选离按钮最近的一侧（上/左/下/右）放置，附小三角指向按钮
 function positionLLMPop(pop, trigger) {
-  if (!trigger || !trigger.getBoundingClientRect) { pop.style.left = '0px'; pop.style.top = '0px'; return; }
+  // renderDigest() 会重建总结卡片从而替换 ⚙ 按钮；定位时优先取当前 DOM 中的最新触发按钮，避免锚到游离旧节点跳到左上角
+  let anchor = trigger && trigger.isConnected ? trigger : null;
+  if (!anchor) anchor = document.querySelector('#dg-sum-wrap [data-sum="cfg"]');
+  if (!anchor || !anchor.isConnected) { closeLLMPop(); return; }
+  _llmAnchorTrigger = anchor;
+  trigger = anchor;
   const r = trigger.getBoundingClientRect();
   const gap = 8, pad = 8, w = pop.offsetWidth, h = pop.offsetHeight;
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, Math.max(lo, hi)));
@@ -1613,6 +1660,10 @@ function bindDigest() {
       App.digestDate = e.target.value || todayStr();
       renderDigest(); renderSidebar();
     }
+  });
+  window.addEventListener('resize', () => {
+    const p = document.getElementById('llm-pop');
+    if (p && !p.classList.contains('hidden')) positionLLMPop(p, null);
   });
 }
 

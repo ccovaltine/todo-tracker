@@ -317,6 +317,17 @@ const Core = (() => {
     return { status: node.status, waiting_on: node.waiting_on || null };
   }
 
+  /* 标题 / 截止日期折叠至 dayEnd（口径同 foldStatus：当日及之前取最后一次变更值；仅有更晚的事件时取首事件的 from 回填当时值） */
+  function foldHistoryAttr(eventLog, node, dayEnd, type, pickTo, pickFrom, fallback) {
+    const evs = eventLog
+      .filter((e) => e.type === type && e.node_id === node.id)
+      .sort((a, b) => tsOf(a) - tsOf(b));
+    const upto = evs.filter((e) => tsOf(e) <= dayEnd);
+    if (upto.length) return pickTo(upto[upto.length - 1]);
+    if (evs.length) { const v = pickFrom(evs[0]); if (v != null) return v; }
+    return fallback;
+  }
+
   /* 非叶节点派生状态（spec 2.2，仅用于快照/统计/聚合展示，不改三视图行渲染）：
      全终态且有 done ⇒ done；全 dropped ⇒ dropped；否则 doing > waiting > todo */
   function deriveStatus(children) {
@@ -413,9 +424,11 @@ const Core = (() => {
       const n = ent.node;
       const own = (evsByNode.get(id) || []).filter((e) => e.type !== 'node.deleted');
       const folded = foldStatus(eventLog, n, end);
-      const item = { title: n.title, status: folded.status, refs: [] };
+      const foldedTitle = foldHistoryAttr(eventLog, n, end, 'node.renamed', (e) => e.payload.to, (e) => e.payload.from, n.title) || n.title;
+      const foldedDue = foldHistoryAttr(eventLog, n, end, 'due.changed', (e) => e.payload.to || null, (e) => e.payload.from || null, n.due_at || null);
+      const item = { title: foldedTitle, status: folded.status, refs: [] };
       if (folded.status === 'waiting' && folded.waiting_on) item.waiting_on = folded.waiting_on;
-      if (n.due_at) item.due_at = n.due_at;
+      if (foldedDue) item.due_at = foldedDue;
       if (createdToday(id)) item.created_today = true;
       const noteEvs = own.filter((e) => e.type === 'note.added').sort((a, b) => tsOf(a) - tsOf(b));
       if (noteEvs.length) item.notes = noteEvs.map((e) => ({ t: hhmmOf(e.occurred_at), text: e.payload.text || '' }));
@@ -593,7 +606,7 @@ const Core = (() => {
   return {
     CONFIG, STATUSES, isTerminal,
     pad2, dayStrOf, dayOf, tsOf, isoFromMs, isoNow: () => isoFromMs(Date.now()), hhmmOf, dayEndMs, unesc, uid,
-    evCatOf, evLabel, migrateData, buildIndex, foldStatus, deriveStatus,
+    evCatOf, evLabel, migrateData, buildIndex, foldStatus, foldHistoryAttr, deriveStatus,
     dayUserEvents, buildDayStats, statsLine, buildSnapshot, fitSnapshotJson, digestUnits,
   };
 })();
