@@ -17,6 +17,7 @@ const evShowable = (ev) => (ev.origin === 'user' || App.state.settings.tlEcho) &
 const Detail = { taskId: null };
 
 Detail.close = function () {
+  if (Detail._closeStatusMenu) Detail._closeStatusMenu();
   Detail.taskId = null;
   App.selectedId = null;
   document.getElementById('detail').classList.remove('open');
@@ -26,6 +27,7 @@ Detail.close = function () {
 
 Detail.render = function (node) {
   const body = document.getElementById('detail-body');
+  Detail._closeStatusMenu?.(); // 重绘前清理上一次菜单的 document 监听
   if (!node) { Detail.close(); return; }
   Detail.taskId = node.id;
   App.selectedId = node.id;
@@ -91,7 +93,7 @@ Detail.render = function (node) {
         <button class="tl-order ${App.state.settings.tlAsc ? 'asc' : ''}" data-act="tl-order"
                 title="切换时间轴排列方向">${App.state.settings.tlAsc ? '↑ 正序' : '↓ 逆序'}</button>
         <button class="tl-order ${App.state.settings.tlEcho ? 'on' : ''}" data-act="tl-echo"
-                title="系统回声审计：显示结构回声与自动状态转移等非用户事件（attr.echo / auto_first_note）">⚑ 回声</button>
+                title="系统回声审计：显示结构回声与自动状态转移等非用户事件（attr.echo / 自动 todo→doing）">⚑ 回声</button>
         <span class="tl-count">${visible.length} 条</span>
         <div class="tl-chip-grid">
           ${TL_CATS.map((c) => `<button class="tl-chip ${App.tlFilter[c.key] ? 'on' : ''}" data-cat="${c.key}">${c.label}</button>`).join('')}
@@ -105,6 +107,36 @@ Detail.render = function (node) {
     </div>
 
     <div class="d-composer">
+      <div class="d-status-row">
+        ${(() => {
+          const archLock = App.view === 'archived' || isInArchivedTree(node);
+          const infer = node.status_source === 'backfill' && (node.status === 'todo' || node.status === 'doing');
+          const labels = { todo: '未开始', doing: '进行中', waiting: '等待外部', done: '已完成', dropped: '已放弃' };
+          const curLabel = labels[node.status] || '进行中';
+          const terminal = node.status === 'done' || node.status === 'dropped';
+          const canMenu = !archLock && !terminal;
+          // 极简状态胶囊：完成/放弃只由上方按钮改；菜单提供「进行中 / 等待外部」，当前项高亮
+          const title = archLock ? '已归档事项不能修改状态，请先移出归档'
+            : terminal ? `${curLabel}：点上方完成/放弃按钮可恢复`
+            : '点击切换状态；进行中也可随工作动态自动判断';
+          const inner = `<span class="d-status-dot st-${node.status}"></span><span>${curLabel}</span>${canMenu ? '<span class="d-status-caret">▾</span>' : ''}`;
+          const opt = (st, label) => `<button type="button" role="option" aria-selected="${node.status === st}" class="d-status-opt${node.status === st ? ' on' : ''}" data-st="${st}">${label}${node.status === st ? ' ✓' : ''}</button>`;
+          return `<span class="d-status-label">状态</span>
+            <div class="d-status-dd" id="d-status-dd">
+              ${canMenu
+                ? `<button type="button" class="d-status-btn" id="d-status-btn" aria-haspopup="listbox" aria-expanded="false" title="${esc(title)}">${inner}</button>`
+                : `<span class="d-status-btn is-static" title="${esc(title)}">${inner}</span>`}
+              ${canMenu ? `<div class="d-status-menu" id="d-status-menu" role="listbox" aria-label="状态调整">
+                ${opt('doing', '进行中')}
+                ${opt('waiting', '等待外部')}
+                <div class="d-status-hint">${node.status === 'todo' ? '写备注/产物也会自动转为进行中' : '进行中可手动设置或随工作动态自动判断'}</div>
+              </div>` : ''}
+            </div>
+            <input type="text" id="d-waiting-on" class="${node.status === 'waiting' ? '' : 'hidden'}" value="${esc(node.waiting_on || '')}"
+                   placeholder="等待谁 / 什么（可选，回车或失焦保存）" maxlength="120"${archLock ? ' disabled' : ''} title="${archLock ? esc(title) : '等待外部的原因或对象，可留空；回车或失焦保存'}">
+            ${infer ? '<span class="d-status-infer" id="d-status-infer">推断状态，请确认<button type="button" class="d-infer-ok" id="d-status-confirm" title="确认当前状态无误（不修改状态值）">确认</button></span>' : ''}`;
+        })()}
+      </div>
       <textarea id="cmp-text" placeholder="记录备注 / 进展，回车发布到时间轴（Shift+回车换行）">${esc(App._cmpDraft.text)}</textarea>
       <div class="cmp-bar">
         <button class="cmp-btn" id="cmp-att" title="选择文件添加节点产物（也可拖拽文件 / Ctrl+V 粘贴截图）">📎 节点产物</button>
@@ -227,6 +259,79 @@ Detail.bind = function (taskId) {
   });
   document.getElementById('d-complete').onclick = () => toggleComplete(taskId);
   document.getElementById('d-abort').onclick = () => toggleAbort(taskId);
+
+  // 极简状态胶囊：菜单提供「进行中 / 等待外部」（当前项高亮，点当前项仅收起菜单），完成/放弃只走上方按钮
+  const statusDd = document.getElementById('d-status-dd');
+  const statusBtn = document.getElementById('d-status-btn');
+  const statusMenu = document.getElementById('d-status-menu');
+  if (statusDd && statusBtn && statusMenu) {
+    const onMenuDocDown = (e) => { if (!statusDd.contains(e.target)) closeStatusMenu(); };
+    const onMenuDocKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeStatusMenu(); statusBtn.focus(); }
+    };
+    function closeStatusMenu() {
+      statusDd.classList.remove('open');
+      statusMenu.classList.remove('open');
+      statusBtn.setAttribute('aria-expanded', 'false');
+      document.removeEventListener('mousedown', onMenuDocDown, true);
+      document.removeEventListener('keydown', onMenuDocKey, true);
+      if (Detail._closeStatusMenu === closeStatusMenu) Detail._closeStatusMenu = null;
+    }
+    Detail._closeStatusMenu = closeStatusMenu; // Detail.render / Detail.close 重绘或关闭时先清理旧监听
+    statusBtn.onclick = () => {
+      const willOpen = !statusMenu.classList.contains('open');
+      closeStatusMenu();
+      if (willOpen) {
+        statusDd.classList.add('open');
+        statusMenu.classList.add('open');
+        statusBtn.setAttribute('aria-expanded', 'true');
+        document.addEventListener('mousedown', onMenuDocDown, true);
+        document.addEventListener('keydown', onMenuDocKey, true);
+      }
+    };
+    statusMenu.querySelectorAll('.d-status-opt').forEach((btn) => {
+      btn.onclick = () => {
+        const to = btn.dataset.st;
+        closeStatusMenu();
+        const t = get(); if (!t) return;
+        if (App.view === 'archived' || isInArchivedTree(t)) { toast('已归档的事项不能修改状态，请先移出归档'); return; }
+        if (!Core.STATUSES.includes(to) || to === t.status) return;
+        if (!changeStatus(t, to, 'manual', to === 'waiting' ? { waiting_on: t.waiting_on || null } : {})) return;
+        save(); refresh(); Detail.render(getTask(taskId));
+        if (to === 'waiting') {
+          const w = document.getElementById('d-waiting-on');
+          if (w) w.focus();
+        }
+      };
+    });
+  }
+  const waitInput = document.getElementById('d-waiting-on');
+  const commitWaitingOn = () => {
+    const t = get(); if (!t || t.status !== 'waiting') return;
+    if (App.view === 'archived' || isInArchivedTree(t)) return;
+    const v = waitInput.value.trim() || null;
+    if (v === (t.waiting_on || null)) return;
+    t.waiting_on = v;
+    // 同步当前这段等待最近一次 status.changed 的 waiting_on，避免快照/折叠仍读到旧文本（不新增事件）
+    const scs = App.state.eventLog.filter((e) => e.type === 'status.changed' && e.node_id === t.id);
+    const last = scs.sort((a, b) => Core.tsOf(a) - Core.tsOf(b)).pop();
+    if (last && last.payload && last.payload.to === 'waiting') last.payload.waiting_on = v;
+    waitInput.value = v || '';
+    save(); refresh();
+  };
+  waitInput.addEventListener('blur', commitWaitingOn);
+  waitInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault(); commitWaitingOn(); waitInput.blur();
+    } else if (e.key === 'Escape') { const t = get(); waitInput.value = (t && t.waiting_on) || ''; waitInput.blur(); }
+  });
+
+  const inferOk = document.getElementById('d-status-confirm');
+  if (inferOk) inferOk.onclick = () => {
+    const t = get(); if (!t || t.status_source !== 'backfill') return;
+    t.status_source = 'user';
+    save(); refresh(); Detail.render(t);
+  };
   const archBtn = document.getElementById('d-archive');
   if (archBtn) archBtn.onclick = () => setArchive(taskId, !getTask(taskId).archived);
   document.getElementById('d-del').onclick = async () => {
@@ -310,9 +415,7 @@ Detail.bind = function (taskId) {
     const box = document.getElementById('cmp-text');
     const v = box ? box.value.trim() : '';
     if (!v) return;
-    logEvent('note.added', t.id, t.parentId || null, { text: v }); // 备注原文逐字存储，渲染时转义
-    // R2 唯一自动转移：首条备注 todo → doing（origin=auto，默认不进动态流/统计/总结）
-    if (t.status === 'todo') changeStatus(t, 'doing', 'auto_first_note', { origin: 'auto' });
+    logEvent('note.added', t.id, t.parentId || null, { text: v }); // 备注原文逐字存储；logEvent 内统一触发 todo→doing 与祖先链自动推进
     App._cmpDraft = { id: t.id, text: '' };
     save(); refresh(); Detail.render(t);
     const nbox = document.getElementById('cmp-text');

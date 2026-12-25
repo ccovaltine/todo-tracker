@@ -75,7 +75,9 @@ const Core = (() => {
         if (p.to === 'done') return '标记完成';
         if (p.to === 'dropped') return '标记放弃（无需完成）';
         if (p.to === 'doing' && (p.from === 'done' || p.from === 'dropped')) return '恢复进行中';
+        if (p.to === 'doing' && p.from === 'waiting') return '取消等待，恢复进行中';
         if (p.to === 'doing' && p.trigger === 'auto_first_note') return '开始进行（首条备注）';
+        if (p.to === 'doing' && p.trigger === 'auto_activity') return '开始进行（有工作动态）';
         if (p.to === 'waiting') return '设为等待中' + (p.waiting_on ? `：${p.waiting_on}` : '');
         return `状态：${p.from ?? '?'} → ${p.to}`;
       }

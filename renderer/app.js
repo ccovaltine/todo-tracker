@@ -338,6 +338,11 @@ function logEvent(type, nodeId, parentId, payload, opts = {}) {
   App.state.eventLog.push(e);
   const n = getTask(nodeId);
   if (n) n.updatedAt = Date.now();
+  // 工作痕迹驱动状态（用户已确认规则）：写备注 / 添加节点产物 → 自身 todo→doing 并沿祖先链向上推进。
+  // 只挂钩这两类事件，changeStatus 产生的 status.changed 不会再次触发，递归安全。
+  if (!App._restoring && (type === 'note.added' || type === 'attachment.added')) {
+    autoStartByActivity(n, type === 'note.added' ? 'auto_first_note' : 'auto_activity');
+  }
   return e;
 }
 
@@ -349,16 +354,57 @@ function nodeEvents(id) {
 /* 某日可见 user 事件（回声与手动隐藏的默认不可见口径，供动态视图/统计/总结） */
 const dayEvents = (day) => Core.dayUserEvents(App.state.eventLog, day);
 
-/* 状态流转（R2）：字段 + 事件一起写。唯一自动转移 = 首条备注 todo→doing（origin=auto）；
-   done / dropped 只能由用户显式设置，不存在任何自动写入终态的代码路径 */
+/* 状态流转（R2）：字段 + 事件一起写。自动转移只发生在非终态之间（origin=auto）：
+   有备注/节点产物 → todo→doing（含沿祖先链向上推进）；done / dropped 只能由用户显式设置 */
 function changeStatus(t, to, trigger, opts = {}) {
+  if (!t || App.view === 'archived' || isInArchivedTree(t)) { // 函数层同样锁定归档事项状态
+    toast('已归档的事项不能修改状态，请先移出归档');
+    return false;
+  }
   const from = t.status;
   t.status = to;
   t.status_source = opts.origin === 'auto' ? 'auto' : 'user';
   t.completedAt = to === 'done' ? Date.now() : null;
   t.abortedAt = to === 'dropped' ? Date.now() : null;
-  if (to !== 'waiting') t.waiting_on = null;
-  logEvent('status.changed', t.id, t.parentId || null, { from, to, trigger }, opts);
+  const payload = { from, to, trigger };
+  if (to === 'waiting') {
+    const w = opts.waiting_on !== undefined ? opts.waiting_on : t.waiting_on;
+    t.waiting_on = (w == null || String(w).trim() === '') ? null : String(w).trim();
+    payload.waiting_on = t.waiting_on;
+  } else t.waiting_on = null;
+  logEvent('status.changed', t.id, t.parentId || null, payload, opts);
+  // 手动开始 / 完成子项同样说明父项已在推进，沿祖先链向上推进未开始的父项
+  if (trigger === 'manual' && (to === 'doing' || to === 'done')) autoStartAncestors(t);
+  return true;
+}
+
+/* 沿祖先链向上自动推进：遇到已完成/放弃、已手动设为等待中或手动设为未开始的父项即停；
+   只改 status='todo' 的祖先（等待中/终态绝不自动覆盖），自动写入 origin='auto' 不进动态流与统计 */
+function autoStartAncestors(node) {
+  if (!node || App._restoring || App.view === 'archived') return;
+  let e = App.index.get(node.id);
+  const seen = new Set([node.id]);
+  while (e && e.parent) {
+    const p = e.parent;
+    if (seen.has(p.id)) break;
+    seen.add(p.id);
+    if (p.archived || isInArchivedTree(p) || Core.isTerminal(p.status) || p.status === 'waiting') break;
+    if (p.status === 'todo') {
+      if (p.status_source === 'user') break; // 用户显式设为「未开始」的父项是边界
+      changeStatus(p, 'doing', 'auto_activity', { origin: 'auto' });
+    }
+    e = App.index.get(p.id);
+  }
+}
+
+/* 备注 / 节点产物落日志后的自动开始：首条备注保持 R2 原语义（自身 todo 必转 doing）；
+   产物使自身 todo→doing 仅限非手动锁定的 todo；随后统一向上推进祖先链 */
+function autoStartByActivity(node, ownTrigger) {
+  if (!node || App._restoring || App.view === 'archived' || isInArchivedTree(node)) return;
+  if (node.status === 'todo' && (ownTrigger === 'auto_first_note' || node.status_source !== 'user')) {
+    changeStatus(node, 'doing', ownTrigger, { origin: 'auto' });
+  }
+  autoStartAncestors(node);
 }
 
 /* ---------- 树操作 ---------- */
@@ -444,8 +490,8 @@ function makeNode(title, priority, dueDate) {
   const np = (priority === '' || priority == null) ? NaN : Number(priority);
   return {
     id: uid(), title, note: '', priority: (np === 0 || np === 1 || np === 2) ? np : 1,
-    status: 'todo', status_source: 'user',           // 工作流状态枚举（R2）
-    waiting_on: null,                                 // 仅 status=waiting 时有意义（M1 无录入入口）
+    status: 'todo', status_source: 'auto',           // 初始未开始是自动默认态；status_source='user' 仅表示用户显式改过状态
+    waiting_on: null,                                 // 等待外部对象/原因（可选），仅 status=waiting 时展示与输出
     archived: false,                                  // 与工作流状态正交的归档位
     completedAt: null, abortedAt: null, archivedAt: null,
     highlight: false, due_at: dueDate || null, parentId: null,
@@ -503,9 +549,10 @@ function setArchive(id, arch) {
   }
   const apply = () => {
     if (arch && unfinishedDescendants(t).length) { toast('分项状态已变化，请确认全部完成后再归档'); return; }
+    const prevArch = !!t.archived;
     t.archived = arch;
     t.archivedAt = arch ? Date.now() : null;
-    logEvent('archived.changed', t.id, null, { to: arch, ...(arch && countDesc(t) ? { with_descendants: true } : {}) });
+    logEvent('archived.changed', t.id, null, { from: prevArch, to: arch, ...(arch && countDesc(t) ? { with_descendants: true } : {}) });
     save(); refresh(); Detail.render(t);
     toast(arch ? '已归档' : '已移出归档');
   };
@@ -1886,6 +1933,17 @@ window.addEventListener('load', async () => {
   }
 }
   (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; normTags(n.children || []); } })(App.state.roots);
+  // 幂等归一：v3 早期 makeNode 给初始 todo 落了 status_source='user'，但它们并非用户手动设为未开始
+  //（从未有过 payload.to==='todo' 的 status.changed 事件）。只改内部来源标记、不改任何 status，使存量树可参与向上推进。
+  (function normTodoSource(list) {
+    for (const n of list) {
+      if (n.status === 'todo' && n.status_source === 'user' &&
+          !App.state.eventLog.some((e) => e.type === 'status.changed' && e.node_id === n.id && e.payload && e.payload.to === 'todo')) {
+        n.status_source = 'auto';
+      }
+      normTodoSource(n.children || []);
+    }
+  })(App.state.roots);
   if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
   if (!App.state.settings.pinGrayDef) { // 一次性：默认纸色由主题纸色改为灰，历史便签跟随
