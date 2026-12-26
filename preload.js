@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('file:saveAttachment', { name, mime, bytes: arrayBuffer }),
   openAttachment: (storedName) => ipcRenderer.invoke('file:openAttachment', storedName),
   revealAttachment: (storedName) => ipcRenderer.invoke('file:revealAttachment', storedName),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   deleteAttachment: (storedName) => ipcRenderer.invoke('file:deleteAttachment', storedName),
   attachURL: (storedName) => 'attach://' + encodeURIComponent(storedName),
   // LLM 当日总结：模型配置由主进程读取（key 不进渲染进程）；手动配置弹窗单独读手动 settings.json

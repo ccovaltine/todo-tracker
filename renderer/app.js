@@ -324,7 +324,7 @@ window.addEventListener('beforeunload', () => {
 /* ---------- 事件日志（M1：扁平 eventLog，spec §2.3）----------
    一个用户动作 = 恰好一条 origin=user 事件；结构回声（priority/highlight 等）一律
    attr.echo + origin=system，默认不出现在动态流、统计与总结输入。动态流排序与
-   coverage 一律使用 occurred_at（M1 中 occurred_at 与 recorded_at 同刻写入，补记编辑属 M2/R3）。 */
+   coverage 一律使用 occurred_at（occurred_at 支持补记/改时，recorded_at 写入后不可变，R3）。 */
 function logEvent(type, nodeId, parentId, payload, opts = {}) {
   const e = {
     id: uid(), type,
@@ -407,7 +407,26 @@ function autoStartByActivity(node, ownTrigger) {
   autoStartAncestors(node);
 }
 
+/* 幂等补齐：非归档、非手动锁定为未开始的 todo 父项，若已有进行中或已完成的后代子项，
+   说明工作早已推进（例如子项在本功能上线前已完成），加载时自动推进为 doing 并写 origin=auto 回声事件。
+   返回本次推进的父项个数。 */
+function reconcileAutoStartParents() {
+  if (App._restoring || App.view === 'archived') return 0;
+  let changed = 0;
+  const hasStartedDesc = (n) => (n.children || []).some((c) => c.status === 'doing' || c.status === 'done' || hasStartedDesc(c));
+  (function walk(list) {
+    for (const n of list || []) {
+      if (n.status === 'todo' && n.status_source !== 'user' && !isInArchivedTree(n) && hasStartedDesc(n)) {
+        if (changeStatus(n, 'doing', 'auto_activity', { origin: 'auto' })) changed++;
+      }
+      walk(n.children);
+    }
+  })(App.state.roots || []);
+  return changed;
+}
+
 /* ---------- 树操作 ---------- */
+
 function buildIndex() {
   App.index.clear();
   (function walk(list, parent, level) {
@@ -759,8 +778,11 @@ function rowHtml(n, level) {
   const kids = visibleKids(n);
   const collapsed = App.collapsed[App.view].has(n.id);
   const doneKids = n.children.filter((k) => k.status === 'done').length;
-  const prog = n.children.length
-    ? `<span class="t-prog"><span class="bar"><i style="width:${(doneKids / n.children.length) * 100}%"></i></span>${doneKids}/${n.children.length}</span>` : '';
+  const activeKids = n.children.filter((k) => k.status !== 'dropped').length; // 已放弃 = 无需完成，不计入进度分母
+  const dropKids = n.children.length - activeKids;
+  const progTitle = dropKids ? `title="已完成 ${doneKids}/${activeKids}（不含 ${dropKids} 项已放弃分项）"` : '';
+  const prog = activeKids > 0
+    ? `<span class="t-prog" ${progTitle}><span class="bar"><i style="width:${(doneKids / activeKids) * 100}%"></i></span>${doneKids}/${activeKids}</span>` : '';
   const nEvs = nodeEvents(n.id);
   const atts = nEvs.filter((e) => e.type === 'attachment.added' && !e.payload.gone).length;
   const hasNote = nEvs.some((e) => e.type === 'note.added');
@@ -778,7 +800,7 @@ function rowHtml(n, level) {
     <button class="tick ${n.status === 'done' ? 'ok' : ''} ${n.status === 'dropped' ? 'abort' : ''}" ${archLock ? 'disabled' : `data-act="tick" data-id="${n.id}"`} title="${tickTitle}">${n.status === 'done' ? '✓' : (n.status === 'dropped' ? '⊘' : '')}</button>
     <div class="t-main" data-act="open" data-id="${n.id}">
       <div class="t-title"><span class="t-title-text">${esc(n.title)}</span>${(n.tags || []).length ? `<span class="t-tags" title="${esc(n.tags.join('、'))}">${n.tags.map((t) => `<i>${esc(t)}</i>`).join('')}</span>` : ''}</div>
-      <div class="t-meta">${sub}${prog}${dueBadge(n)}
+      <div class="t-meta">${sub}${prog}${dueBadge(n)}${n.status === 'waiting' ? `<span class="t-wait" title="${esc(n.waiting_on ? '等待外部：' + n.waiting_on : '等待外部（未填写等待对象）')}">⏸ ${n.waiting_on ? '等待：' + esc(n.waiting_on) : '等待外部'}</span>` : ''}
         ${hasNote ? '<span title="有备注">🗎</span>' : ''}
         ${atts ? `<span title="节点产物 ${atts} 个">📎 ${atts}</span>` : ''}
         <span>${n.archived ? `归档于 ${fmtTs(n.archivedAt)}` : n.status === 'dropped' ? `⊘ 放弃于 ${fmtTs(n.abortedAt)}` : `更新于 ${fmtTs(n.updatedAt)}`}</span>
@@ -852,6 +874,7 @@ function tagBarHtml(mode) {
 
 function renderList() {
   const box = document.getElementById('task-list');
+  if (App.view === 'entity') { renderEntityView(); return; }
   const roots = visibleRoots();
   const tag = viewTag();
   const tagBar = App.view === 'archived' ? tagBarHtml('bar') : '';
@@ -896,13 +919,30 @@ function renderSidebar() {
   document.getElementById('count-today').textContent = todayN;
   document.getElementById('count-active').textContent = roots;
   document.getElementById('count-archived').textContent = App.state.roots.filter((r) => r.archived).length;
+  const refIdx = Core.collectRefIndex(App.state.roots, App.state.eventLog);
+  document.getElementById('count-entity').textContent = refIdx.length || '';
+  document.getElementById('count-entity').title = `引用实体 ${refIdx.length} 个`;
   document.getElementById('count-digest').textContent = dayEvents(App.digestDate).length;
   document.getElementById('stats').innerHTML =
     `今日待办主项 <b>${todayN}</b> 项<br>逾期 <b>${overdue}</b> 项<br>进行中主项 <b>${roots}</b> · 分项 <b>${act.length - roots}</b>`;
 }
 let _sumSyncKey = '';
+/* 工具栏随视图同步（不依赖只能从侧边栏进入）：实体视图有自己的筛选栏，隐藏全局搜索/级别/高亮/FAB */
+function syncToolbarForView() {
+  document.getElementById('view-title').textContent =
+    { today: '今日', active: '进行中', archived: '已归档', entity: '实体', digest: '动态' }[App.view] || '';
+  const special = App.view === 'archived' || App.view === 'digest' || App.view === 'entity';
+  document.getElementById('fab-wrap').classList.toggle('hidden', special);
+  document.getElementById('fab-panel').classList.add('hidden');
+  const isDigest = App.view === 'digest';
+  const isEntity = App.view === 'entity';
+  document.getElementById('filter-priority').classList.toggle('hidden', isDigest || isEntity);
+  document.getElementById('filter-highlight').classList.toggle('hidden', isDigest || isEntity);
+  document.getElementById('search').classList.toggle('hidden', isEntity);
+}
 function refresh() {
   computeTodayFlags();
+  syncToolbarForView();
   if (App.view === 'digest') {
     renderDigest();
     const k = App.view + '|' + App.digestDate; // 进入动态视图或换日期时，以磁盘文件为准重读总结
@@ -911,6 +951,141 @@ function refresh() {
   else { renderList(); document.getElementById('dg-sum-wrap').classList.add('hidden'); }
   renderPinboard();
   renderSidebar();
+}
+
+/* ---------- 「实体」视图（引用 #URL / 提及 @token 两个 Tab） ---------- */
+function entityTab() {
+  return App.state.settings.entityTab === 'mentions' ? 'mentions' : 'refs';
+}
+function openNodeDetailById(nodeId) {
+  const t = getTask(nodeId);
+  if (!t) { toast('该事项已不存在'); return; }
+  App.selectedId = nodeId;
+  Detail.render(t);
+}
+function entitySourceHtml(s, i) {
+  const path = (s.pathTitles || []).slice(0, -1).map(esc).join(' <i>›</i> ');
+  // 出处徽标只表达来源类型（标题 / 备注 / 等待对象），不写时间：跨天汇集时零碎 HH:MM 噪音大；
+  // 备注的具体发生时间放到行悬停 tooltip 里按需查看（Notion / Linear 反向链接列表的克制做法）
+  const tipTime = s.field === 'note' && s.occurred_at ? ` · 记录于 ${s.occurred_at.slice(0, 10)} ${Core.hhmmOf(s.occurred_at)}` : '';
+  const badge = s.field === 'title'
+    ? '<span class="es-badge title">标题</span>'
+    : s.field === 'waiting_on'
+      ? '<span class="es-badge wait">等待对象</span>'
+      : '<span class="es-badge note">备注</span>';
+  return `<div class="es-row" data-es-idx="${i}" role="button" tabindex="0" title="打开该事项详情${s.nodeArchived ? '（已归档）' : ''}${tipTime}">
+    <div class="es-head">${badge}${path ? `<span class="es-path">${path} <i>›</i></span>` : ''}<b class="es-node">${esc(s.nodeTitle)}</b>
+      ${s.nodeArchived ? '<span class="es-arch">已归档</span>' : ''}
+      <span class="es-open">详情 ›</span></div>
+    <div class="es-snip">${esc(s.snippet.length > 120 ? s.snippet.slice(0, 120) + '…' : s.snippet)}</div>
+  </div>`;
+}
+function renderEntityView() {
+  const box = document.getElementById('task-list');
+  const tab = entityTab();
+  const refs = Core.collectRefIndex(App.state.roots, App.state.eventLog);
+  const mentions = Core.collectMentionIndex(App.state.roots, App.state.eventLog);
+  const q = (App._entityQuery || '').toLowerCase();
+  const kind = App._entityKind || 'all';
+  box.innerHTML = `
+    <div class="entity-wrap">
+      <div class="entity-bar">
+        <div class="entity-tabs" role="tablist">
+          <button class="entity-tab ${tab === 'refs' ? 'on' : ''}" data-ent-tab="refs" role="tab" aria-selected="${tab === 'refs'}">⛓ 引用 <i>${refs.length}</i></button>
+          <button class="entity-tab ${tab === 'mentions' ? 'on' : ''}" data-ent-tab="mentions" role="tab" aria-selected="${tab === 'mentions'}">@ 提及 <i>${mentions.length}</i></button>
+        </div>
+        ${tab === 'refs' ? `<div class="entity-kinds">
+          <button class="atag ${kind === 'all' ? 'on' : ''}" data-ent-kind="all">全部</button>
+          <button class="atag ${kind === 'pr' ? 'on' : ''}" data-ent-kind="pr">PR</button>
+          <button class="atag ${kind === 'link' ? 'on' : ''}" data-ent-kind="link">链接</button>
+        </div>` : ''}
+        <input type="search" id="entity-search" class="entity-search" placeholder="${tab === 'refs' ? '筛选链接 / 短名 / 来源事项…' : '筛选 @人名 / 来源事项…'}" value="${esc(App._entityQuery || '')}">
+      </div>
+      <div class="entity-hint">${tab === 'refs'
+        ? '在标题、备注或等待对象中写 <b>#https://…</b> 即自动收录引用；同一链接多次出现自动合并，跨仓库同编号 PR 自动带 org/repo 前缀。'
+        : '在标题、备注或等待对象（waiting_on）中写 <b>@人名</b> 即自动收录提及；邮箱里的 @域名（如 name@huawei.com）不计入。'}</div>
+      <div id="entity-cards"></div>
+    </div>`;
+  const cardsBox = document.getElementById('entity-cards');
+  const drawCards = () => {
+    const q = (App._entityQuery || '').toLowerCase();
+    const k = App._entityKind || 'all';
+    let list;
+    if (tab === 'refs') {
+      list = refs.filter((r) => (k === 'all' || r.kind === k) && (!q || [r.url, r.label, r.org || '', r.repo || '', ...r.sources.map((s) => s.nodeTitle + ' ' + s.snippet)].join(' ').toLowerCase().includes(q)));
+      cardsBox.innerHTML = list.length ? list.map((r) => `
+        <div class="entity-card">
+          <div class="ec-head">
+            <span class="ec-kind ${r.kind}">${r.kind === 'pr' ? '⛓' : '🔗'}</span>
+            <span class="ec-label" title="${esc(r.label)}">${esc(r.label)}</span>
+            <span class="ec-count" title="出现 ${r.count} 处">${r.count} 处</span>
+            <span class="ec-actions">
+              <button class="ec-btn" data-ent-act="open" data-url="${esc(r.url)}">打开</button>
+              <button class="ec-btn" data-ent-act="copy" data-url="${esc(r.url)}">复制链接</button>
+            </span>
+          </div>
+          <div class="ec-url" title="${esc(r.url)}">${esc(r.url)}</div>
+          <div class="es-list">${r.sources.map((s, i) => entitySourceHtml(s, i)).join('')}</div>
+        </div>`).join('')
+        : `<div class="empty-hint">${q || k !== 'all' ? '没有符合筛选条件的引用实体' : '暂无引用实体 — 在事项标题或备注里写 #https://… 即可收录'}</div>`;
+    } else {
+      list = mentions.filter((m) => !q || [m.token, ...m.sources.map((s) => s.nodeTitle + ' ' + s.snippet)].join(' ').toLowerCase().includes(q));
+      cardsBox.innerHTML = list.length ? list.map((m) => `
+        <div class="entity-card mention">
+          <div class="ec-head">
+            <span class="ec-mention-pill">${esc(m.label)}</span>
+            <span class="ec-count" title="提及 ${m.count} 处">提及 ${m.count} 处</span>
+            <span class="ec-time">${m.lastAt ? '最近 ' + fmtTs(m.lastAt) : ''}</span>
+          </div>
+          <div class="es-list">${m.sources.map((s, i) => entitySourceHtml(s, i)).join('')}</div>
+        </div>`).join('')
+        : `<div class="empty-hint">${q ? '没有符合筛选条件的提及实体' : '暂无提及实体 — 在事项标题或备注里写 @人名 即可收录（邮箱域名不计入）'}</div>`;
+    }
+    cardsBox.querySelectorAll('.entity-card').forEach((card, ci) => { card.__sources = list[ci].sources; });
+    cardsBox.querySelectorAll('[data-ent-act]').forEach((btn) => {
+      btn.onclick = async () => {
+        const url = btn.dataset.url || '';
+        if (!/^https?:\/\//i.test(url)) { toast('仅允许打开 http/https 链接'); return; }
+        if (btn.dataset.entAct === 'copy') {
+          try { await navigator.clipboard.writeText(url); toast('已复制链接'); }
+          catch (err) { toast('复制失败，请手动复制'); }
+        } else {
+          try {
+            const res = await window.api.openExternal(url);
+            if (res && res.ok === false) toast(res.error || '打开链接失败');
+          } catch (err) { toast('打开链接失败'); }
+        }
+      };
+    });
+    cardsBox.querySelectorAll('.es-row').forEach((row) => {
+      const card = row.closest('.entity-card');
+      const openSrc = () => {
+        const s = card && card.__sources && card.__sources[Number(row.dataset.esIdx)];
+        if (s) openNodeDetailById(s.nodeId);
+      };
+      row.onclick = openSrc;
+      row.onkeydown = (ev) => { if (ev.key === 'Enter' && ev.target === row) { ev.preventDefault(); openSrc(); } };
+    });
+  };
+  drawCards();
+  box.querySelectorAll('[data-ent-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      const next = btn.dataset.entTab === 'mentions' ? 'mentions' : 'refs';
+      if (next === entityTab()) return;
+      App.state.settings.entityTab = next;
+      App._entityQuery = '';
+      save();
+      renderEntityView();
+    };
+  });
+  box.querySelectorAll('[data-ent-kind]').forEach((btn) => {
+    btn.onclick = () => { App._entityKind = btn.dataset.entKind; renderEntityView(); };
+  });
+  const esInput = document.getElementById('entity-search');
+  esInput.addEventListener('input', () => {
+    App._entityQuery = esInput.value.trim();
+    drawCards(); // 只重绘卡片容器，保留搜索框焦点与光标
+  });
 }
 
 /* 从磁盘重读全部总结（summaries\*.md）：外部删除/编辑文件后，回到应用即生效 */
@@ -1362,7 +1537,7 @@ function sumPromptFixedLines(day) {
     '  - notes[]：当日备注（{t: HH:MM, text: 原文逐字}），是过程记录，措辞不改变 status 的事实。',
     '  - files[]：当日添加的节点产物文件（{t: HH:MM, name: 文件名}），属于当日实际产出的依据。',
     '  - planned_subitems：立项时一并规划的子项标题——只是计划，绝不代表已经做了。',
-    '  - created_today：当日新建（各层级均适用，同样只是计划起点）；due_at：截止日期；refs：引用短名（如有）。',
+    '  - created_today：当日新建（各层级均适用，同样只是计划起点）；due_at：截止日期；refs：节点标题与备注中 # 标记 URL 解析出的引用短名列表（如有）；mentions：标题、备注与等待对象（waiting_on）中 @ 标记提及的人名 token 列表（仅非空时出现，如有）。',
     '  - notes_truncated / items_truncated：因超长省略了部分备注或事项的标记，被省略不代表未发生，不要据此推断当天只做了一部分。',
     '- 快照未出现的事项当日无动态；删除的节点不进入快照。',
   ];
@@ -1774,14 +1949,6 @@ function bindEvents() {
     App.view = btn.dataset.view;
     if (Detail.taskId) Detail.close(); // 切换视图时收起详情面板
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b === btn));
-    document.getElementById('view-title').textContent =
-      { today: '今日', active: '进行中', archived: '已归档', digest: '动态' }[App.view];
-    document.getElementById('fab-wrap').classList.toggle('hidden',
-      App.view === 'archived' || App.view === 'digest');
-    document.getElementById('fab-panel').classList.add('hidden');
-    const isDigest = App.view === 'digest';
-    document.getElementById('filter-priority').classList.toggle('hidden', isDigest);
-    document.getElementById('filter-highlight').classList.toggle('hidden', isDigest);
     refresh();
   });
 
@@ -1968,6 +2135,7 @@ window.addEventListener('load', async () => {
   if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
   if (!App.digestDate) App.digestDate = todayStr();
   buildIndex();
+  if (reconcileAutoStartParents()) save(); // 补齐历史已完成/进行中子项对应的未开始父项（先于首次渲染）
   Theme.applyById(App.state.settings.theme); Theme.init();
   bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); bindPaste(); bindBackupUI(); refresh();
   // 2026-12-24 事故整改：取消启动自动清扫。历史上此处自动删除曾在迁移改造中因保留名单缺陷

@@ -15,7 +15,8 @@ const Core = (() => {
   const CONFIG = {
     PROJECT_WINDOW_MS: 120000,  // 立项合并窗口：顶层 node.created 后 120s 内的直接子级创建并入 planned_subitems（仅展示层）
     SUM_TRUNCATE: 32000,        // 总结提示词截断阈值（JSON 快照比旧行文本费字，由 24000 上调）
-    MARK_SYMBOL: '#',           // R4 引用标记符号（M2 启用，先占位）
+    MARK_SYMBOL: '#',           // R4 引用标记符号：#URL ⇒ ref 实体（读时派生，不落库）
+    MENTION_SYMBOL: '@',        // R4 提及标记符号：@token ⇒ mention（读时派生，不落库）
     R5_WAITING_WORDS: ['等待', '待确认', '待回归', '待合入', '卡在', '阻塞', '需要重新', '需重新', '还差'], // M3 占位
     R5_DONE_WORDS: ['已合入', '已完成', '搞定', '已上线', '闭环'],                                             // M3 占位
   };
@@ -316,7 +317,7 @@ const Core = (() => {
       const first = sc[0];
       return { status: first.payload.from, waiting_on: first.payload.from === 'waiting' ? (first.payload.waiting_on || null) : null };
     }
-    return { status: node.status, waiting_on: node.waiting_on || null };
+    return { status: node.status, waiting_on: node.status === 'waiting' ? (node.waiting_on || null) : null };
   }
 
   /* 标题 / 截止日期折叠至 dayEnd（口径同 foldStatus：当日及之前取最后一次变更值；仅有更晚的事件时取首事件的 from 回填当时值） */
@@ -335,7 +336,7 @@ const Core = (() => {
   function deriveStatus(children) {
     if (!children.length) return null;
     if (children.every(isTerminal)) return children.includes('done') ? 'done' : 'dropped';
-    if (children.includes('doing')) return 'doing';
+    if (children.includes('doing') || children.includes('done')) return 'doing'; // 部分子项已完成也说明已开工
     if (children.includes('waiting')) return 'waiting';
     return 'todo';
   }
@@ -344,6 +345,210 @@ const Core = (() => {
 
   function dayUserEvents(eventLog, day) {
     return eventLog.filter((e) => evVisibleUser(e) && dayOf(e.occurred_at) === day);
+  }
+
+  /* ---------- R4 引用 / 提及实体化（显式标记、读时派生、不落库、文本逐字不动）----------
+     语法：MARK_SYMBOL 紧跟 http(s):// URL ⇒ ref；MENTION_SYMBOL 紧跟字母/数字/下划线/连字符/中文 ⇒ mention。
+     解析函数每次调用时从 CONFIG（或 opts 覆盖）读取符号，改配置后下次聚合自然全量重析。 */
+  const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const refMarkSymbol = (opts) => (opts && opts.markSymbol) || CONFIG.MARK_SYMBOL || '#';
+  const mentionSymbol = (opts) => (opts && opts.mentionSymbol) || CONFIG.MENTION_SYMBOL || '@';
+  function refUrlRe(mark) {
+    // 先匹配非空白、非中英文括号与 CJK 句读的连续序列，再用 cleanUrlTail 剔除紧贴尾部的 ASCII 标点
+    return new RegExp(escapeRe(mark) + '(https?:\\/\\/[^\\s<>"\'（）【】《》「」『』〔〕：，。；、！？…]+)', 'g');
+  }
+  const TRAIL_PUNCT_RE = /[.,;:!?)\]}>»"']+$/;
+  const cleanUrlTail = (raw) => String(raw || '').replace(TRAIL_PUNCT_RE, '');
+
+  // URL 归一化键：比较时忽略协议头（http/https）、host 大小写与末尾斜杠
+  function normalizeRefKey(url) {
+    const s = String(url || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const slash = s.indexOf('/');
+    if (slash < 0) return s.toLowerCase();
+    return s.slice(0, slash).toLowerCase() + s.slice(slash);
+  }
+
+  function makeRefEntity(url) {
+    const ent = { kind: 'link', url, key: normalizeRefKey(url) };
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        const segs = u.pathname.split('/').filter(Boolean);
+        for (let i = 2; i < segs.length - 1; i++) {
+          if (segs[i] === 'pull' && /^\d+$/.test(segs[i + 1])) {
+            // 路径前缀多段时取 pull 紧邻前两段作为 org/repo（覆盖 gitcode/github 常见 org/repo/pull/n）
+            ent.kind = 'pr';
+            ent.number = Number(segs[i + 1]);
+            ent.org = segs[i - 2];
+            ent.repo = segs[i - 1];
+          }
+        }
+      }
+    } catch (e) { /* 解析失败保留 link 原文，不报错阻塞 */ }
+    return ent;
+  }
+
+  // 解析单段文本中的 ref 实体（按归一化 URL 去重、保持首次出现顺序）；无标记的裸 URL 一律忽略
+  function parseRefs(text, opts) {
+    const s = String(text ?? '');
+    if (!s) return [];
+    const re = refUrlRe(refMarkSymbol(opts));
+    const seen = new Set(), out = [];
+    let m;
+    while ((m = re.exec(s))) {
+      const url = cleanUrlTail(m[1]);
+      if (!url || !/^https?:\/\/.+/i.test(url)) continue;
+      const key = normalizeRefKey(url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(makeRefEntity(url));
+    }
+    return out;
+  }
+
+  // 解析单段文本中的 @token（去重、按首次出现顺序返回 token 字符串数组，不含 @）；
+  // 排除邮箱域名：@ 紧邻 ASCII 邮箱本地部分字符（字母数字/._%+-）时不算提及，如 lihuaichao@huawei.com 中的 @huawei；
+  // 中文紧邻（提醒@张三）或空白/标点后的 @ 仍正常识别。
+  function parseMentions(text, opts) {
+    const s = String(text ?? '');
+    if (!s) return [];
+    const re = new RegExp('(?<![A-Za-z0-9._%+-])' + escapeRe(mentionSymbol(opts)) + '([A-Za-z0-9_\\-\\u4e00-\\u9fff]+)', 'g');
+    const seen = new Set(), out = [];
+    let m;
+    while ((m = re.exec(s))) { if (!seen.has(m[1])) { seen.add(m[1]); out.push(m[1]); } }
+    return out;
+  }
+
+  // 聚合一个节点（标题 + 备注文本数组）内去重后的 ref 实体列表
+  function collectNodeRefs(title, noteTexts, opts) {
+    const seen = new Set(), out = [];
+    for (const t of [title || '', ...((noteTexts || []))]) {
+      for (const ent of parseRefs(t, opts)) {
+        if (!seen.has(ent.key)) { seen.add(ent.key); out.push(ent); }
+      }
+    }
+    return out;
+  }
+
+  function collectMentions(title, noteTexts, opts) {
+    const seen = new Set(), out = [];
+    for (const t of [title || '', ...((noteTexts || []))]) {
+      for (const tok of parseMentions(t, opts)) {
+        if (!seen.has(tok)) { seen.add(tok); out.push(tok); }
+      }
+    }
+    return out;
+  }
+
+  // link 短名：去协议头后的 host/...（超 48 字符截断为前 47 字符 + …）
+  function linkShortName(url) {
+    const s = String(url || '').replace(/^https?:\/\//i, '');
+    return s.length > 48 ? s.slice(0, 47) + '…' : s;
+  }
+
+  /* 短名消歧：scopePool 为同一聚合范围（如一次 buildSnapshot 的全部 PR 实体）去重后的实体池；
+     同一 number 出现在不同 org/repo（按 org/repo 字符串比较，同一 URL 去重后不会与自身误判）下，
+     该编号全部 PR 短名升级为 "{org}/{repo} PR {n}"，否则 "PR {n}"；结果按首次出现顺序稳定去重。 */
+  function shortNamesForRefs(entities, scopePool) {
+    const prPool = (scopePool || entities || []).filter((e) => e.kind === 'pr');
+    const out = [], seen = new Set();
+    for (const ent of entities || []) {
+      let shortName;
+      if (ent.kind === 'pr') {
+        const repoKey = `${ent.org}/${ent.repo}`;
+        const collide = prPool.some((p) => `${p.org}/${p.repo}` !== repoKey && p.number === ent.number);
+        shortName = collide ? `${repoKey} PR ${ent.number}` : `PR ${ent.number}`;
+      } else shortName = linkShortName(ent.url);
+      if (!seen.has(shortName)) { seen.add(shortName); out.push(shortName); }
+    }
+    return out;
+  }
+
+  /* 「实体」视图的纯函数索引：实时树当前标题 + eventLog 中未隐藏的 note.added 备注文本读时派生，
+     不存储、不改数据；deleted 幽灵节点不在树中自然不出现。sources 逐段记录出处（标题 / 具体备注事件）。 */
+  function liveEntitySegments(roots, eventLog) {
+    const notesByNode = new Map();
+    for (const e of eventLog || []) {
+      if (!e || e.type !== 'note.added' || e.hidden) continue;
+      if (!notesByNode.has(e.node_id)) notesByNode.set(e.node_id, []);
+      notesByNode.get(e.node_id).push(e);
+    }
+    for (const list of notesByNode.values()) list.sort((a, b) => tsOf(a) - tsOf(b));
+    const segs = [];
+    (function walk(list, inArch, path) {
+      for (const n of list || []) {
+        const arch = inArch || !!n.archived;
+        const pathTitles = path.concat(n.title);
+        segs.push({ node: n, nodeArchived: arch, pathTitles, field: 'title', eventId: null, text: n.title || '', occurred_at: null, at: Number(n.updatedAt) || 0 });
+        if (n.status === 'waiting' && n.waiting_on) {
+          segs.push({ node: n, nodeArchived: arch, pathTitles, field: 'waiting_on', eventId: null, text: String(n.waiting_on), occurred_at: null, at: Number(n.updatedAt) || 0 });
+        }
+        for (const e of notesByNode.get(n.id) || []) {
+          segs.push({ node: n, nodeArchived: arch, pathTitles, field: 'note', eventId: e.id, text: e.payload && e.payload.text || '', occurred_at: e.occurred_at || null, at: tsOf(e) });
+        }
+        walk(n.children || [], arch, pathTitles);
+      }
+    })(roots, false, []);
+    return segs;
+  }
+
+  function makeSourceOfSeg(seg) {
+    return {
+      nodeId: seg.node.id, nodeTitle: seg.node.title, pathTitles: seg.pathTitles,
+      field: seg.field, eventId: seg.eventId, snippet: seg.text,
+      occurred_at: seg.occurred_at, nodeArchived: seg.nodeArchived, _at: seg.at,
+    };
+  }
+  function sortSourcesDesc(sources) {
+    return sources.sort((a, b) => (b._at - a._at) || (a.eventId || '').localeCompare(b.eventId || '')).map((s) => {
+      const { _at, ...rest } = s; return rest;
+    });
+  }
+
+  // 引用实体索引：按归一化 URL 跨出处去重（http/https、host 大小写、末尾斜杠差异合并）；PR 短名按全树 PR 池消歧
+  function collectRefIndex(roots, eventLog, opts) {
+    const byKey = new Map();
+    for (const seg of liveEntitySegments(roots, eventLog)) {
+      for (const ent of parseRefs(seg.text, opts)) {
+        if (!byKey.has(ent.key)) {
+          byKey.set(ent.key, {
+            key: ent.key, kind: ent.kind, url: ent.url,
+            ...(ent.kind === 'pr' ? { org: ent.org, repo: ent.repo, number: ent.number } : {}),
+            _poolEnt: ent, _rawSources: [],
+          });
+        }
+        byKey.get(ent.key)._rawSources.push(makeSourceOfSeg(seg));
+      }
+    }
+    const pool = [...byKey.values()].map((it) => it._poolEnt);
+    const out = [...byKey.values()].map((it) => {
+      const sources = sortSourcesDesc(it._rawSources);
+      return {
+        key: it.key, kind: it.kind, url: it.url,
+        ...(it.kind === 'pr' ? { org: it.org, repo: it.repo, number: it.number } : {}),
+        label: shortNamesForRefs([it._poolEnt], pool)[0] || it.url,
+        count: sources.length,
+        sources,
+        lastAt: sources.length ? Math.max(...it._rawSources.map((s) => s._at)) : 0,
+      };
+    });
+    return out.sort((a, b) => b.lastAt - a.lastAt);
+  }
+
+  // 提及实体索引：按 @token 跨出处聚合（邮箱域名已被 parseMentions 排除）；lastAt = 最近一次提及时间
+  function collectMentionIndex(roots, eventLog, opts) {
+    const byToken = new Map();
+    for (const seg of liveEntitySegments(roots, eventLog)) {
+      for (const tok of parseMentions(seg.text, opts)) {
+        if (!byToken.has(tok)) byToken.set(tok, { token: tok, label: mentionSymbol(opts) + tok, _rawSources: [] });
+        byToken.get(tok)._rawSources.push(makeSourceOfSeg(seg));
+      }
+    }
+    return [...byToken.values()].map((it) => {
+      const sources = sortSourcesDesc(it._rawSources);
+      const lastAt = it._rawSources.length ? Math.max(...it._rawSources.map((s) => s._at)) : 0;
+      return { token: it.token, label: it.label, count: sources.length, sources, lastAt };
+    }).sort((a, b) => b.lastAt - a.lastAt || b.count - a.count || a.token.localeCompare(b.token, 'zh'));
   }
 
   /* ---------- 语义统计（R6）：各计数与事件对拍 ---------- */
@@ -418,6 +623,8 @@ const Core = (() => {
     }
 
     const createdToday = (id) => dayEvents.some((e) => e.type === 'node.created' && e.node_id === id);
+    const itemRefEnts = new Map(); // item 对象 → 该节点读时解析出的去重 ref 实体
+    const allPrPool = new Map();   // 全快照 PR 实体池（按归一化 URL 去重），用于跨仓同号短名消歧
 
     /* 递归构建快照节点；hasDay = 自身或后代当日有可见 user 事件 */
     function buildNode(id) {
@@ -433,7 +640,17 @@ const Core = (() => {
       if (foldedDue) item.due_at = foldedDue;
       if (createdToday(id)) item.created_today = true;
       const noteEvs = own.filter((e) => e.type === 'note.added').sort((a, b) => tsOf(a) - tsOf(b));
+      const noteTexts = noteEvs.map((e) => e.payload.text || '');
       if (noteEvs.length) item.notes = noteEvs.map((e) => ({ t: hhmmOf(e.occurred_at), text: e.payload.text || '' }));
+      // R4：对快照当日末态折叠标题 + 快照内备注文本读时派生 refs / mentions，文本本身逐字不动
+      const refsEnts = collectNodeRefs(foldedTitle, noteTexts);
+      itemRefEnts.set(item, refsEnts);
+      for (const re of refsEnts) if (re.kind === 'pr' && !allPrPool.has(re.key)) allPrPool.set(re.key, re);
+      const mts = collectMentions(foldedTitle, noteTexts);
+      if (folded.status === 'waiting' && folded.waiting_on) { // 等待对象里的 @人名 同样属于该节点提及（统一提及语义）
+        for (const tok of parseMentions(folded.waiting_on)) if (!mts.includes(tok)) mts.push(tok);
+      }
+      if (mts.length) item.mentions = mts; // 仅非空时输出，避免快照噪音
       const attEvs = own.filter((e) => e.type === 'attachment.added' && !e.payload.gone).sort((a, b) => tsOf(a) - tsOf(b));
       if (attEvs.length) item.files = attEvs.map((e) => ({ t: hhmmOf(e.occurred_at), name: e.payload.name || '附件' }));
       const planned = (plannedOf.get(id) || []).sort((a, b) => tsOf(a) - tsOf(b));
@@ -470,6 +687,9 @@ const Core = (() => {
         if (d) item.status = d;
       }
     });
+
+    const pool = [...allPrPool.values()];
+    for (const [it, ents] of itemRefEnts) it.refs = shortNamesForRefs(ents, pool);
 
     const times = dayEvents.map(tsOf).sort((a, b) => a - b);
     return {
@@ -610,6 +830,8 @@ const Core = (() => {
     pad2, dayStrOf, dayOf, tsOf, isoFromMs, isoNow: () => isoFromMs(Date.now()), hhmmOf, dayEndMs, unesc, uid,
     evCatOf, evLabel, migrateData, buildIndex, foldStatus, foldHistoryAttr, deriveStatus,
     dayUserEvents, buildDayStats, statsLine, buildSnapshot, fitSnapshotJson, digestUnits,
+    parseRefs, parseMentions, collectNodeRefs, collectMentions, shortNamesForRefs, linkShortName, normalizeRefKey,
+    collectRefIndex, collectMentionIndex,
   };
 })();
 

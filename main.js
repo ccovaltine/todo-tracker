@@ -415,6 +415,15 @@ if (gotSingleInstanceLock) app.whenReady().then(() => {
       if (win) win.setTitleBarOverlay({ color, symbolColor });
     } catch (err) { /* 平台不支持时忽略 */ }
   });
+  // R4 引用胶囊点击外部链接：严格仅放行 http: / https:（拒绝 file: / javascript: 等）
+  ipcMain.handle('shell:openExternal', async (_e, rawUrl) => {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, error: '仅允许打开 http/https 链接' };
+      await shell.openExternal(u.toString());
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e.message || String(e) }; }
+  });
 
   // ---- 当日总结：按日期存为独立 Markdown 文件（summaries\YYYY-MM-DD.md）----
   const SAFE_DATE = /^\d{4}-\d{2}-\d{2}$/;

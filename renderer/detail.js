@@ -14,10 +14,35 @@ const evCat = (ev) => Core.evCatOf(ev); // 兼容旧调用形态（传事件对�
 /* 事件可见性：分类开关 + 默认仅 user 事件（attr.echo 等回声需开审计开关） */
 const evShowable = (ev) => (ev.origin === 'user' || App.state.settings.tlEcho) && App.tlFilter[Core.evCatOf(ev)];
 
-const Detail = { taskId: null };
+const Detail = { taskId: null, _backfill: { open: false, value: '' } };
+
+/* ---------- R3 时间工具（datetime-local 本地时间 ↔ 带偏移 ISO）---------- */
+function localDatetimeToMs(s) {
+  const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const [, y, mo, d, h, mi, se] = m.map(Number);
+  const dt = new Date(y, mo - 1, d, h, mi, se || 0, 0);
+  if (!Number.isFinite(dt.getTime())) return null;
+  // 严格校验真实日历日期（拒绝 2026-02-31 或 25:00 之类被 Date 自动进位的输入）
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d || dt.getHours() !== h || dt.getMinutes() !== mi) return null;
+  return dt.getTime();
+}
+function toDatetimeLocalValue(iso) {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+function isValidDayStr(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))) return false;
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dstr(dt) === s;
+}
+
 
 Detail.close = function () {
   if (Detail._closeStatusMenu) Detail._closeStatusMenu();
+  if (Detail._composerRO) { Detail._composerRO.disconnect(); Detail._composerRO = null; }
   Detail.taskId = null;
   App.selectedId = null;
   document.getElementById('detail').classList.remove('open');
@@ -36,6 +61,10 @@ Detail.render = function (node) {
   body.classList.remove('hidden');
 
   if (!App._cmpDraft || App._cmpDraft.id !== node.id) App._cmpDraft = { id: node.id, text: '' };
+  if (!Detail._backfill || Detail._backfill.id !== node.id) {
+    Detail._backfill = { id: node.id, open: Detail._backfill ? !!Detail._backfill.open : false, value: '' };
+  }
+  if (Detail._lastNodeId !== node.id) { Detail._lastNodeId = node.id; Detail._waitEditId = null; }
 
   // 面包屑路径
   const path = [];
@@ -47,7 +76,18 @@ Detail.render = function (node) {
   const visible = all.filter((ev) => !ev.hidden && evShowable(ev));
   const hiddenN = all.filter((ev) => ev.hidden && evShowable(ev)).length;
   const doneKids = node.children.filter((k) => k.status === 'done').length;
+  const activeKids = node.children.filter((k) => k.status !== 'dropped').length; // 已放弃不计入分母
+  const dropKids = node.children.length - activeKids;
   const info = getInfo(node.id);
+  const archLock = App.view === 'archived' || isInArchivedTree(node);
+  const dueChips = [[0, '今天'], [1, '明天'], [7, '+7天']];
+  // R4 引用胶囊：当前标题 + 当前可见备注文本读时派生（无 ref 时完全不输出容器）
+  const visNotes = visible.filter((ev) => ev.type === 'note.added').map((ev) => ev.payload.text || '');
+  const refEnts = Core.collectNodeRefs(node.title, visNotes);
+  const refChips = refEnts.map((ent) => ({
+    url: ent.url, kind: ent.kind, label: Core.shortNamesForRefs([ent], refEnts)[0] || ent.url,
+  }));
+  const bf = Detail._backfill || { open: false, value: '' };
 
   body.innerHTML = `
     <div class="d-head">
@@ -58,12 +98,17 @@ Detail.render = function (node) {
       </div>
       <div class="d-props">
         <span class="t-lvl" title="层级">第 ${info.level} 层</span>
-        <select id="d-priority">
+        <select id="d-priority"${archLock ? ' disabled' : ''} title="${archLock ? '已归档的事项不能修改优先级，请先移出归档' : '优先级'}">
           ${[0, 1, 2].map((p) => `<option value="${p}" ${node.priority === p ? 'selected' : ''}>${PRIORITY[p]}优先级</option>`).join('')}
         </select>
-        <input type="date" id="d-due" value="${node.due_at || ''}" title="截止日期">
-        <button class="d-star ${node.highlight ? 'on' : ''}" id="d-star">${node.highlight ? '★' : '☆'} 高亮</button>
+        <span class="d-due-wrap">
+          <input type="date" id="d-due" value="${node.due_at || ''}" title="${archLock ? '已归档的事项不能修改截止日期，请先移出归档' : '截止日期'}"${archLock ? ' disabled' : ''}>
+          ${dueChips.map(([off, lb]) => `<button type="button" class="due-chip" data-dueoff="${off}"${archLock ? ' disabled' : ''} title="${archLock ? '已归档的事项不能修改截止日期，请先移出归档' : '快捷设置：' + lb}">${lb}</button>`).join('')}
+          <button type="button" class="due-clear ${node.due_at ? '' : 'hidden'}" id="d-due-clear"${archLock ? ' disabled' : ''} title="清除截止日期">✕</button>
+        </span>
+        <button class="d-star ${node.highlight ? 'on' : ''}" id="d-star"${archLock ? ' disabled' : ''} title="${archLock ? '已归档的事项不能修改高亮，请先移出归档' : '高亮'}">${node.highlight ? '★' : '☆'} 高亮</button>
       </div>
+      ${refChips.length ? `<div class="d-refs">${refChips.map((r) => `<button type="button" class="d-ref-chip ${r.kind}" data-refurl="${esc(r.url)}" title="${esc(r.url)} · 点击用默认浏览器打开">${r.kind === 'pr' ? '⛓' : '🔗'} ${esc(r.label)}</button>`).join('')}</div>` : ''}
       <div class="d-tags">
         <span class="d-tags-label">🏷 标签</span>
         ${(node.tags || []).map((t) => `<span class="tag-chip">${esc(t)}<button data-tagdel="${esc(t)}" title="移除标签">✕</button></span>`).join('')}
@@ -82,7 +127,7 @@ Detail.render = function (node) {
           ? '<button class="btn warn" id="d-archive">↩ 移出归档</button>'
           : node.parentId ? '' : `<button class="btn" id="d-archive"${archTip}>▤ 归档</button>`}`;
         })()}
-        ${node.children.length ? `<span class="kids-done">分项 ${doneKids}/${node.children.length}</span>` : ''}
+        ${activeKids > 0 ? `<span class="kids-done"${dropKids ? ` title="不含 ${dropKids} 项已放弃分项（放弃 = 无需完成）"` : ''}>分项 ${doneKids}/${activeKids}</span>` : ''}
         <button class="btn danger" id="d-del" style="margin-left:auto">删除</button>
       </div>
     </div>
@@ -132,12 +177,18 @@ Detail.render = function (node) {
                 <div class="d-status-hint">${node.status === 'todo' ? '写备注/产物也会自动转为进行中' : '进行中可手动设置或随工作动态自动判断'}</div>
               </div>` : ''}
             </div>
-            <input type="text" id="d-waiting-on" class="${node.status === 'waiting' ? '' : 'hidden'}" value="${esc(node.waiting_on || '')}"
-                   placeholder="等待谁 / 什么（可选，回车或失焦保存）" maxlength="120"${archLock ? ' disabled' : ''} title="${archLock ? esc(title) : '等待外部的原因或对象，可留空；回车或失焦保存'}">
+            ${node.status === 'waiting' ? `<span class="d-wait-field" id="d-wait-field">${waitFieldInnerHtml(node, archLock)}</span>` : ''}
             ${infer ? '<span class="d-status-infer" id="d-status-infer">推断状态，请确认<button type="button" class="d-infer-ok" id="d-status-confirm" title="确认当前状态无误（不修改状态值）">确认</button></span>' : ''}`;
         })()}
       </div>
       <textarea id="cmp-text" placeholder="记录备注 / 进展，回车发布到时间轴（Shift+回车换行）">${esc(App._cmpDraft.text)}</textarea>
+      <div class="cmp-bf-bar">
+        <button type="button" class="cmp-bf-toggle ${bf.value ? 'has-val' : ''}" id="cmp-bf-toggle" title="可选：将备注补记到指定发生时间（默认按当前时间）">🕐 ${bf.value ? '补记：' + esc(bf.value.slice(5).replace('T', ' ')) : '补记时间'}</button>
+        <div class="cmp-bf-controls ${bf.open ? '' : 'hidden'}" id="cmp-bf-controls">
+          <input type="datetime-local" id="cmp-bf-input" value="${esc(bf.value)}">
+          <button type="button" class="ev-mini" id="cmp-bf-now" title="清空补记时间，恢复按当前时间发布">现在</button>
+        </div>
+      </div>
       <div class="cmp-bar">
         <button class="cmp-btn" id="cmp-att" title="选择文件添加节点产物（也可拖拽文件 / Ctrl+V 粘贴截图）">📎 节点产物</button>
         <span class="cmp-hint">回车发布 · 输入后自动清空</span>
@@ -147,6 +198,18 @@ Detail.render = function (node) {
     </div>
   `;
   Detail.bind(node.id);
+  // 底部 composer 会随补记行展开/换行改变高度：用 ResizeObserver 同步 #d-scroll 底部留白，避免末条时间轴被遮挡
+  if (Detail._composerRO) Detail._composerRO.disconnect();
+  const syncScrollPad = () => {
+    const sc = document.getElementById('d-scroll'), cm = body.querySelector('.d-composer');
+    if (sc && cm && cm.isConnected) sc.style.paddingBottom = (cm.offsetHeight + 14) + 'px';
+  };
+  syncScrollPad();
+  if (typeof ResizeObserver !== 'undefined') {
+    Detail._composerRO = new ResizeObserver(syncScrollPad);
+    const cm = body.querySelector('.d-composer');
+    if (cm) Detail._composerRO.observe(cm);
+  }
   // 正序模式默认定位到最新（面板每次渲染滚动都会重置，统一落到底部）
   if (App.state.settings.tlAsc) Detail.scrollBottom();
 };
@@ -192,9 +255,18 @@ Detail.evHtml = function (ev, isLast) {
   return `<div class="ev ${Core.evCatOf(ev)}${ev.origin !== 'user' ? ' echo' : ''}${isLast ? ' last' : ''}">
     <span class="ev-dot"></span>
     ${bodyHtml}
-    <div class="ev-time">${echoMark}${fmtTs(Core.tsOf(ev))}<button class="ev-hide" data-act="hide" data-evid="${ev.id}" title="隐藏此条动态">隐藏</button>${canDel ? `<button class="ev-del" data-act="del" data-evid="${ev.id}" title="删除此条动态">删除</button>` : ''}</div>
+    <div class="ev-time" data-evid="${ev.id}">${echoMark}<span class="ev-ts" data-act="edit-time" data-evid="${ev.id}" title="点击修改发生时间（occurred_at；录入时间 recorded_at 不变）">${fmtTs(Core.tsOf(ev))}</span><button type="button" class="ev-time-btn" data-act="edit-time" data-evid="${ev.id}" title="修改发生时间（补记/改时）">改时</button><button class="ev-hide" data-act="hide" data-evid="${ev.id}" title="隐藏此条动态">隐藏</button>${canDel ? `<button class="ev-del" data-act="del" data-evid="${ev.id}" title="删除此条动态">删除</button>` : ''}</div>
   </div>`;
 };
+
+function waitFieldInnerHtml(node, archLock) {
+  if (!node || node.status !== 'waiting') return '';
+  if (node.waiting_on && Detail._waitEditId !== node.id) {
+    return `<span class="d-wait-chip" id="d-wait-chip" tabindex="0" role="button" title="${archLock ? '已归档事项不能修改等待对象' : '点击修改等待对象（Enter 编辑，Esc 还原）'}"><span class="d-wait-chip-txt">⏸ ${esc(node.waiting_on)}</span>${archLock ? '' : '<button type="button" class="d-wait-chip-x" id="d-wait-clear" title="清除等待对象（状态仍为等待外部）">✕</button>'}</span>`;
+  }
+  return `<input type="text" id="d-waiting-on" value="${esc(node.waiting_on || '')}"
+    placeholder="等待谁 / 什么（可选，回车或失焦保存）" maxlength="120"${archLock ? ' disabled' : ''} title="${archLock ? '已归档事项不能修改状态，请先移出归档' : '等待外部的原因或对象，可留空；回车或失焦保存'}">`;
+}
 
 /* ---------- 交互绑定 ---------- */
 Detail.bind = function (taskId) {
@@ -216,23 +288,59 @@ Detail.bind = function (taskId) {
 
   document.getElementById('d-priority').onchange = (e) => {
     const t = get(); if (!t) return;
+    if (App.view === 'archived' || isInArchivedTree(t)) {
+      toast('已归档的事项不能修改优先级，请先移出归档'); Detail.render(t); return;
+    }
     const old = PRIORITY[t.priority], v = Number(e.target.value);
     t.priority = v;
     logEvent('attr.echo', t.id, null, { field: 'priority', from: old, to: PRIORITY[v] }, { origin: 'system' }); // 整理动作：结构回声
     save(); refresh();
   };
-  document.getElementById('d-due').onchange = (e) => {
-    const t = get(); if (!t) return;
-    const v = e.target.value || null;
+  // 截止日期：onchange / 快捷 chip / ✕ 清除统一走 setDueVal（同值不发事件；归档函数层拦截并还原输入）
+  const setDueVal = (v) => {
+    const t = get(); if (!t) return false;
+    if (App.view === 'archived' || isInArchivedTree(t)) {
+      toast('已归档的事项不能修改截止日期，请先移出归档'); Detail.render(t); return false;
+    }
+    v = v || null;
+    if (v != null && !isValidDayStr(v)) { toast('截止日期格式无效'); Detail.render(t); return false; }
+    if (v === (t.due_at || null)) return false;
     logEvent('due.changed', t.id, null, { from: t.due_at || null, to: v });
-    t.due_at = v; save(); Detail.render(t); refresh();
+    t.due_at = v;
+    save(); Detail.render(t); refresh();
+    return true;
   };
+  Detail.setDue = setDueVal; // 供面板内入口与测试调用（每次 bind 绑定当前 taskId）
+  document.getElementById('d-due').onchange = (e) => setDueVal(e.target.value || null);
+  document.querySelectorAll('#detail-body .due-chip').forEach((b) => {
+    b.onclick = () => {
+      const d = new Date(); d.setDate(d.getDate() + Number(b.dataset.dueoff || 0));
+      setDueVal(dstr(d));
+    };
+  });
+  const dueClear = document.getElementById('d-due-clear');
+  if (dueClear) dueClear.onclick = () => setDueVal(null);
   document.getElementById('d-star').onclick = () => {
     const t = get(); if (!t) return;
+    if (App.view === 'archived' || isInArchivedTree(t)) {
+      toast('已归档的事项不能修改高亮，请先移出归档'); Detail.render(t); return;
+    }
     t.highlight = !t.highlight;
     logEvent('attr.echo', t.id, null, { field: 'highlight', from: !t.highlight, to: t.highlight }, { origin: 'system' });
     save(); Detail.render(t); refresh();
   };
+
+  // R4 引用胶囊：仅用系统默认浏览器打开 http(s) 链接（主进程二次校验协议）
+  document.querySelectorAll('#detail-body .d-ref-chip').forEach((b) => {
+    b.onclick = async () => {
+      const url = b.dataset.refurl || '';
+      if (!/^https?:\/\//i.test(url)) { toast('仅支持打开 http/https 链接'); return; }
+      try {
+        const r = await window.api.openExternal(url);
+        if (r && r.ok === false) toast('无法打开链接：' + (r.error || '未知原因'));
+      } catch (err) { toast('无法打开链接：' + (err.message || err)); }
+    };
+  });
 
   // 标签：回车添加，✕ 移除（整理动作，不记入事件日志）
   const tagAdd = document.getElementById('d-tag-add');
@@ -305,26 +413,94 @@ Detail.bind = function (taskId) {
       };
     });
   }
-  const waitInput = document.getElementById('d-waiting-on');
-  const commitWaitingOn = () => {
+  // 等待对象（waiting_on）：参考 Material Input Chip + Slack 自定义状态——输入框为草稿态，Enter/失焦提交后收口为已提交 chip；
+  // 点 chip 文字重编辑（预填选中）、Esc 还原 chip、chip 尾 ✕ 清除。所有更新只局部改 #d-wait-field / 横幅 / 对应时间轴文字，
+  // 不整块 Detail.render，避免失焦提交时重建 DOM 抢走用户正要聚焦的备注框（#cmp-text）。
+  let suppressWaitBlur = false; // 程序化替换输入框（Esc 取消/chip 重绘）时屏蔽其连带 blur，绝不误提交草稿
+  function applyWaitVal(raw, focusMode) {
     const t = get(); if (!t || t.status !== 'waiting') return;
     if (App.view === 'archived' || isInArchivedTree(t)) return;
-    const v = waitInput.value.trim() || null;
-    if (v === (t.waiting_on || null)) return;
+    const v = String(raw || '').trim() || null;
+    if (v === (t.waiting_on || null)) {
+      Detail._waitEditId = null;
+      renderWaitField(focusMode || 'none');
+      return;
+    }
     t.waiting_on = v;
-    // 同步当前这段等待最近一次 status.changed 的 waiting_on，避免快照/折叠仍读到旧文本（不新增事件）
-    const scs = App.state.eventLog.filter((e) => e.type === 'status.changed' && e.node_id === t.id);
+    // 同步当前这段等待最近一次「设为等待中」事件的 waiting_on（与 foldStatus 同按 occurred_at 取末次；不新增事件）
+    const scs = App.state.eventLog.filter((e) => e.type === 'status.changed' && e.node_id === t.id && e.payload && e.payload.to === 'waiting');
     const last = scs.sort((a, b) => Core.tsOf(a) - Core.tsOf(b)).pop();
-    if (last && last.payload && last.payload.to === 'waiting') last.payload.waiting_on = v;
-    waitInput.value = v || '';
+    if (last) last.payload.waiting_on = v;
+    Detail._waitEditId = null;
     save(); refresh();
-  };
-  waitInput.addEventListener('blur', commitWaitingOn);
-  waitInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-      e.preventDefault(); commitWaitingOn(); waitInput.blur();
-    } else if (e.key === 'Escape') { const t = get(); waitInput.value = (t && t.waiting_on) || ''; waitInput.blur(); }
-  });
+    if (last) {
+      const timeEl = document.querySelector(`.ev-time[data-evid="${last.id}"]`);
+      const evTitle = timeEl && timeEl.closest('.ev') && timeEl.closest('.ev').querySelector('.ev-title');
+      if (evTitle) evTitle.textContent = Core.evLabel(last);
+    }
+    renderWaitField(focusMode || (v ? 'chip' : 'input'));
+  }
+  function renderWaitField(focusTarget) {
+    const box = document.getElementById('d-wait-field');
+    if (!box) return;
+    const t = get();
+    suppressWaitBlur = true;
+    try { box.innerHTML = t ? waitFieldInnerHtml(t, App.view === 'archived' || isInArchivedTree(t)) : ''; }
+    finally { suppressWaitBlur = false; }
+    bindWaitField();
+    if (focusTarget === 'input') {
+      const w = document.getElementById('d-waiting-on');
+      if (w && !w.disabled) { w.focus(); try { w.select(); } catch (_) {} }
+    } else if (focusTarget === 'chip') {
+      const c = document.getElementById('d-wait-chip');
+      if (c) c.focus();
+    }
+  }
+  function bindWaitField() {
+    const box = document.getElementById('d-wait-field');
+    if (!box) return;
+    const input = box.querySelector('#d-waiting-on');
+    if (input) {
+      input.addEventListener('blur', () => {
+        if (suppressWaitBlur || !input.isConnected) return;
+        // 失焦提交草稿并收成 chip（不主动抢焦点）；只局部刷新字段容器与横幅/对应时间轴文字，不动 #cmp-text 焦点
+        applyWaitVal(input.value, 'none');
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          const v = input.value.trim();
+          applyWaitVal(v, v ? 'chip' : 'input');
+        } else if (e.key === 'Escape') {
+          e.preventDefault(); e.stopPropagation();
+          Detail._waitEditId = null;
+          renderWaitField(null);
+          const target = document.getElementById('d-wait-chip') || document.getElementById('d-waiting-on');
+          if (target) target.focus();
+        }
+      });
+      return;
+    }
+    const chip = box.querySelector('#d-wait-chip');
+    if (chip) {
+      const startEdit = () => {
+        const t = get(); if (!t || t.status !== 'waiting') return;
+        if (App.view === 'archived' || isInArchivedTree(t)) { toast('已归档的事项不能修改状态，请先移出归档'); return; }
+        Detail._waitEditId = t.id;
+        renderWaitField('input');
+      };
+      chip.addEventListener('click', (e) => {
+        if (e.target.closest('#d-wait-clear')) return;
+        startEdit();
+      });
+      chip.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && e.target === chip) { e.preventDefault(); startEdit(); }
+      });
+    }
+    const clearBtn = box.querySelector('#d-wait-clear');
+    if (clearBtn) clearBtn.onclick = (e) => { e.stopPropagation(); applyWaitVal('', 'input'); };
+  }
+  bindWaitField();
 
   const inferOk = document.getElementById('d-status-confirm');
   if (inferOk) inferOk.onclick = () => {
@@ -370,6 +546,8 @@ Detail.bind = function (taskId) {
       const a = actEl.dataset.act;
       if (a === 'edit-note') { Detail.startNoteEdit(t, actEl.dataset.evid); return; }
       if (a === 'note-save' || a === 'note-cancel') { Detail.finishNoteEdit(t, a === 'note-save', actEl.dataset.evid); return; }
+      if (a === 'edit-time') { Detail.startTimeEdit(taskId, actEl.dataset.evid); return; }
+      if (a === 'time-save' || a === 'time-cancel') { Detail.finishTimeEdit(t, a === 'time-save', actEl.dataset.evid); return; }
       if (a === 'hide') {
         const ev = findEv(actEl.dataset.evid);
         if (ev) { ev.hidden = true; save(); Detail.render(t); }
@@ -410,16 +588,48 @@ Detail.bind = function (taskId) {
 
   // ---------- 底部发布区 ----------
   const ta = document.getElementById('cmp-text');
+  const bfToggle = document.getElementById('cmp-bf-toggle');
+  const bfControls = document.getElementById('cmp-bf-controls');
+  const bfInput = document.getElementById('cmp-bf-input');
+  const syncBfToggle = () => {
+    const v = Detail._backfill.value || '';
+    bfToggle.textContent = v ? `🕐 补记：${v.slice(5).replace('T', ' ')}` : '🕐 补记时间';
+    bfToggle.classList.toggle('has-val', !!v);
+  };
+  bfToggle.onclick = () => {
+    Detail._backfill.open = !Detail._backfill.open;
+    bfControls.classList.toggle('hidden', !Detail._backfill.open);
+    if (Detail._backfill.open) bfInput.focus();
+  };
+  bfInput.addEventListener('input', () => { Detail._backfill.value = bfInput.value; syncBfToggle(); });
+  bfInput.addEventListener('change', () => { Detail._backfill.value = bfInput.value; syncBfToggle(); });
+  document.getElementById('cmp-bf-now').onclick = () => {
+    Detail._backfill.value = ''; bfInput.value = ''; syncBfToggle(); ta.focus();
+  };
   const publish = () => {
     const t = get(); if (!t) return;
     const box = document.getElementById('cmp-text');
     const v = box ? box.value.trim() : '';
     if (!v) return;
-    logEvent('note.added', t.id, t.parentId || null, { text: v }); // 备注原文逐字存储；logEvent 内统一触发 todo→doing 与祖先链自动推进
+    // R3 补记：只设置该备注的 occurred_at（recorded_at 仍由 logEvent 写当前真实时间）
+    const rawBf = bfInput ? bfInput.value : (Detail._backfill.value || '');
+    let bfMs = null;
+    const opts = {};
+    if (rawBf) {
+      bfMs = localDatetimeToMs(rawBf);
+      if (bfMs == null) { toast('补记时间无效，请检查日期时间'); return; }
+      opts.occurred_at = Core.isoFromMs(bfMs);
+    }
+    logEvent('note.added', t.id, t.parentId || null, { text: v }, opts); // 备注原文逐字存储；logEvent 内统一触发 todo→doing 与祖先链自动推进
     App._cmpDraft = { id: t.id, text: '' };
+    Detail._backfill = { id: t.id, open: false, value: '' }; // 发布后重置回默认（当前时间）并收起
     save(); refresh(); Detail.render(t);
     const nbox = document.getElementById('cmp-text');
     if (nbox) nbox.focus();
+    if (bfMs != null && Core.dayOf(Core.isoFromMs(bfMs)) !== todayStr()) {
+      const d = new Date(bfMs);
+      toast(`已补记到 ${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}（可在对应日期动态中查看）`);
+    }
   };
   ta.addEventListener('input', () => { App._cmpDraft.text = ta.value; });
   ta.addEventListener('keydown', (e) => {
@@ -480,6 +690,50 @@ Detail.finishNoteEdit = function (task, doSave, evid) {
     if (ev && ta.value.trim()) ev.payload.text = ta.value.trim(); // 静默更新，不额外记录事件
   }
   save(); Detail.render(task);
+};
+
+/* ---------- 时间轴事件发生时间（occurred_at）内联改时（R3）----------
+   只改 e.occurred_at，绝不改 recorded_at，也不新增任何事件；归档下允许改时间戳（属记录修正，不触发状态变更）。 */
+Detail.startTimeEdit = function (taskId, evid) {
+  const ev = App.state.eventLog.find((x) => x.id === evid); if (!ev) return;
+  const row = document.querySelector(`#d-scroll .ev-time[data-evid="${CSS.escape(String(evid))}"]`);
+  if (!row) return;
+  const existing = row.querySelector('.ev-time-input');
+  if (existing) { existing.focus(); return; } // 重复点击不冲掉正在输入的草稿
+  row.innerHTML = `<span class="ev-time-edit">
+    <input type="datetime-local" class="ev-time-input" data-evid="${esc(evid)}" value="${esc(toDatetimeLocalValue(ev.occurred_at))}">
+    <button type="button" class="ev-mini primary" data-act="time-save" data-evid="${esc(evid)}">保存</button>
+    <button type="button" class="ev-mini" data-act="time-cancel" data-evid="${esc(evid)}">取消</button>
+  </span>`;
+  const inp = row.querySelector('.ev-time-input');
+  inp.focus();
+  inp.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // 输入法组合中 Enter/Escape 不提交不取消
+    if (e.key === 'Enter') {
+      e.preventDefault(); e.stopPropagation();
+      Detail.finishTimeEdit(getTask(taskId) || { id: taskId }, true, evid);
+    } else if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      Detail.finishTimeEdit(getTask(taskId) || { id: taskId }, false, evid);
+    }
+  });
+};
+
+Detail.finishTimeEdit = function (task, doSave, evid) {
+  const inp = evid
+    ? document.querySelector(`#d-scroll .ev-time-input[data-evid="${CSS.escape(String(evid))}"]`)
+    : document.querySelector('#d-scroll .ev-time-input');
+  if (doSave && inp) {
+    const ev = App.state.eventLog.find((x) => x.id === (inp.dataset.evid || evid));
+    const ms = localDatetimeToMs(inp.value);
+    if (!ev || ms == null) { toast('发生时间无效，未保存'); return; }
+    if (Core.tsOf(ev) !== ms) {
+      ev.occurred_at = Core.isoFromMs(ms); // recorded_at 保持不变
+      save(); refresh();
+    }
+  }
+  // 取消或已保存：直接按 eventLog 当前值重绘（不读取输入框残留草稿）
+  if (task) Detail.render(task);
 };
 
 /* ---------- 上传附件 ---------- */
