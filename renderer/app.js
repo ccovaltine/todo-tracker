@@ -1118,7 +1118,7 @@ function renderEntityView() {
 /* 图谱 Tab：基于 Cytoscape.js + fCoSE（本地 vendor，无网络依赖）。
    - 绘图、命中检测、滚轮缩放/平移、节点拖拽全部由 Cytoscape 引擎负责（不再手写 SVG 力导向与指针捕获）；
    - 布局用 fCoSE（避免重叠 + 标签宽度计入占位 + 连通分量打包）或内置 breadthfirst 左右分层（减少二部图交叉）；
-   - 三类节点颜色/形状强区分：事项 = 中性白灰卡片（小圆角矩形），引用(PR/链接) = 蓝色胶囊，@人名 = 暖琥珀橙胶囊；
+   - 三类节点颜色/形状强区分：事项 = 主题色卡片（小圆角矩形），引用(PR/链接) = 中性灰胶囊，@人名 = 暖琥珀橙胶囊；
      悬停/选中只改描边宽度与颜色，不改节点透明度；搜索 dim 仅作用于搜索过滤；
    - 配色通过 getComputedStyle 读取主题变量并混色成具体 rgb()（Cytoscape 画布不解析 CSS var()），主题切换自动重应用。 */
 function destroyEntityGraph() {
@@ -1136,9 +1136,9 @@ function renderEntityGraph(rootEl, refs, mentions) {
   const graph = Core.buildEntityGraph(App.state.roots, App.state.eventLog, refs, mentions);
   let baseNodes = graph.nodes, baseEdges = graph.edges;
   let baseById = new Map(baseNodes.map((n) => [n.id, n]));
-  const defaults = { ref: true, mention: true, hier: true, co: false, orphan: false };
+  const defaults = { ref: true, mention: true, hier: true, orphan: true };
   const state = Object.assign({}, defaults, App._egLayers || {}, { q: App._entityQuery || '' });
-  App._egLayers = { ref: state.ref, mention: state.mention, hier: state.hier, co: state.co, orphan: state.orphan };
+  App._egLayers = { ref: state.ref, mention: state.mention, hier: state.hier, orphan: state.orphan };
   const allItems = () => baseNodes.filter((n) => n.nodeType === 'item');
   // 根事项家族分组：rootId -> 该根事项及全部子孙事项（DFS 序，根在首位）
   const familyRootId = (n) => {
@@ -1167,9 +1167,8 @@ function renderEntityGraph(rootEl, refs, mentions) {
     const valid = new Set(allItems().map((n) => n.id));
     for (const id of App._egCheckedIds) if (valid.has(id)) checkedIds.add(id);
   } else {
-    for (const list of buildFamilies().values()) {
-      if (famHasRel(list)) for (const n of list) checkedIds.add(n.id);
-    }
+    // 默认勾选「有关联事项树 + 无关联孤点事项树」全部事项（「无关联事项孤点」默认勾选展示）
+    for (const n of allItems()) checkedIds.add(n.id);
   }
   const persistChecked = () => { App._egCheckedIds = Array.from(checkedIds); };
   persistChecked();
@@ -1182,7 +1181,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
   syncOrphanState();
   let pickerOpen = !!App._egTaskListOpen;
   let pickerCat = App._egPickerCat || 'all';
-  let pickerTag = null; // 当前生效的标签筛选（与状态分类取交集；null = 不按标签过滤）
+  const pickerTags = new Set(); // 当前生效的多选标签筛选（标签之间取并集，与状态分类取交集；空集 = 不按标签过滤）
   const layoutState = { mode: App._egLayout === 'layered' ? 'layered' : 'fcose' };
   App._egLayout = layoutState.mode;
 
@@ -1193,13 +1192,12 @@ function renderEntityGraph(rootEl, refs, mentions) {
           <button class="atag" data-eg-layer="ref">🔗 引用连线</button>
           <button class="atag" data-eg-layer="mention">@ 提及连线</button>
           <button class="atag" data-eg-layer="hier">父子层级线</button>
-          <button class="atag" data-eg-layer="co">事项共现虚线</button>
           <button class="atag" data-eg-layer="orphan">无关联事项孤点</button>
         </div>
         <div class="eg-actions">
           <span class="eg-stats"></span>
           <div class="entity-tabs eg-layout-tabs" role="group" aria-label="布局方式">
-            <button class="entity-tab" data-eg-layout="fcose" title="fCoSE 防重叠力导向布局">力导向</button>
+            <button class="entity-tab" data-eg-layout="fcose" title="按关联关系自然聚拢排布，自动防重叠">自由分布</button>
             <button class="entity-tab" data-eg-layout="layered" title="实体在左、事项在右分层排布并按关联重心排序，减少交叉">分层</button>
           </div>
           <button class="ec-btn" data-eg-act="fit">适应视图</button>
@@ -1310,16 +1308,15 @@ function renderEntityGraph(rootEl, refs, mentions) {
       grandFill: dark ? mixRgb(stone, panel, 0.72) : mixRgb(stone, panel, 0.85),
       grandBorder: dark ? mixRgb(stone, '#ffffff', 0.18) : mixRgb(stone, panel, 0.3),
       grandText: dark ? mixRgb(stone, '#f7efe4', 0.6) : mixRgb(stone, '#3d2917', 0.5),
-      refFill: mixRgb(accent, panel, dark ? 0.78 : 0.86),
-      refBorder: 'rgb(' + accent.join(',') + ')',
-      refText: dark ? mixRgb(accent, '#ffffff', 0.38) : mixRgb(accent, '#10224a', 0.32),
+      refFill: mixRgb(text3, panel, dark ? 0.86 : 0.92),
+      refBorder: 'rgb(' + text3.join(',') + ')',
+      refText: 'rgb(' + text.join(',') + ')',
       menFill: mixRgb(p1, panel, dark ? 0.78 : 0.86),
       menBorder: dark ? mixRgb(p1, '#ffffff', 0.15) : mixRgb(p1, '#92400e', 0.32),
       menText: dark ? '#fcd34d' : '#b45309',
-      refEdge: mixRgb(accent, bg, dark ? 0.32 : 0.36),
+      refEdge: mixRgb(text3, bg, dark ? 0.25 : 0.28),
       menEdge: mixRgb(p1, bg, dark ? 0.3 : 0.32),
       hierEdge: mixRgb(text3, bg, 0.35),
-      coEdge: mixRgb(text3, bg, 0.3),
     };
     if (isOneNote) {
       Object.assign(pal, {
@@ -1415,10 +1412,9 @@ function renderEntityGraph(rootEl, refs, mentions) {
         width: 'data(sw)', 'overlay-opacity': 0,
         'transition-property': 'opacity', 'transition-duration': 120,
       })
-      .selector('edge.ref').style({ 'line-color': P.refEdge })
-      .selector('edge.mention').style({ 'line-color': P.menEdge })
-      .selector('edge.hier').style({ 'line-color': P.hierEdge, 'line-style': 'dashed', 'line-dash-pattern': [5, 5] })
-      .selector('edge.co').style({ 'line-color': P.coEdge, 'line-style': 'dotted', 'line-dash-pattern': [2, 4] })
+      .selector('edge.ref').style({ 'line-color': P.refEdge, 'line-style': 'dashed', 'line-dash-pattern': [6, 4] })
+      .selector('edge.mention').style({ 'line-color': P.menEdge, 'line-style': 'dashed', 'line-dash-pattern': [6, 4] })
+      .selector('edge.hier').style({ 'line-color': P.hierEdge, 'line-style': 'solid' })
       .selector('node.dim').style({ opacity: 0.36 })
       .selector('edge.dim-edge').style({ opacity: 0.12 });
   }
@@ -1469,8 +1465,6 @@ function renderEntityGraph(rootEl, refs, mentions) {
         if (t) visible.set(t.id, t);
       }
     }
-    const activeEntity = new Set();
-    for (const n of visible.values()) if (n.nodeType !== 'item') activeEntity.add(n.id);
     const depthCache = new Map();
     const itemDepthOf = (n) => {
       if (depthCache.has(n.id)) return depthCache.get(n.id);
@@ -1499,7 +1493,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
           }
         } catch (e) { /* 非标准 URL 保留原标签 */ }
       } else if (n.nodeType === 'item') {
-        // 事项胶囊去掉 #http(s):// 标记（链接已由蓝色实体节点表达），保留事项名与 @人名，避免一排同前缀的长 URL 胶囊
+        // 事项胶囊去掉 #http(s):// 标记（链接已由灰色实体节点表达），保留事项名与 @人名，避免一排同前缀的长 URL 胶囊
         const cleaned = n.label.replace(/#[a-z][a-z0-9+.-]*:\/\/\S+/gi, ' ').replace(/[ \t]{2,}/g, ' ').replace(/[：:，,、；;]\s*([@\n]|$)/g, '$1').trim();
         if (cleaned) shortLabel = cleaned.replace(/\s+$/g, '');
       }
@@ -1537,23 +1531,6 @@ function renderEntityGraph(rootEl, refs, mentions) {
     }
     if (state.hier) {
       for (const n of visible.values()) if (n.parentItemId && visIds.has(n.parentItemId)) pushEdge(n.parentItemId, n.id, 'hier', 1);
-    }
-    if (state.co) {
-      const byEnt = new Map();
-      for (const e of baseEdges) {
-        if (!visIds.has(e.s) || !activeEntity.has(e.t)) continue;
-        if (!byEnt.has(e.t)) byEnt.set(e.t, []);
-        byEnt.get(e.t).push(e.s);
-      }
-      const pairSeen = new Set();
-      for (const list of byEnt.values()) {
-        for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
-          const a = list[i] < list[j] ? list[i] + '|' + list[j] : list[j] + '|' + list[i];
-          if (pairSeen.has(a)) continue;
-          pairSeen.add(a);
-          pushEdge(list[i], list[j], 'co', 1);
-        }
-      }
     }
     return els;
   }
@@ -1932,7 +1909,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
         animate: false, fit: false,
         nodeDimensionsIncludeLabels: true, avoidOverlap: true,
         nodeSeparation: 30,
-        idealEdgeLength: (e) => (e.hasClass('hier') ? 52 : e.hasClass('co') ? 95 : 72),
+        idealEdgeLength: (e) => (e.hasClass('hier') ? 52 : 72),
         edgeElasticity: (e) => (e.hasClass('hier') ? 0.45 : 0.32),
         nodeRepulsion: 5200,
         gravity: 0.32,
@@ -2285,7 +2262,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
     }
     return [...map.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], 'zh'));
   };
-  let lastPkTagSig = null, lastPkTagFilterDom = null;
+  let lastPkTagSig = null;
   const buildByParent = (items) => {
     const byParent = new Map();
     for (const n of items) {
@@ -2321,7 +2298,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
     }
     return out;
   };
-  // 统一计算「分类 ∩ 标签」筛选结果，供清单渲染、标签计数、全选共用，保证三者严格一致
+  // 统一计算「分类 ∩ (标签并集)」筛选结果，供清单渲染、标签筛选条、全选共用，保证严格一致
   const pkFilterState = () => {
     const items = allItems();
     const byParent = buildByParent(items);
@@ -2329,10 +2306,16 @@ function renderEntityGraph(rootEl, refs, mentions) {
     const cat = curPkCat();
     const base = pkCatBaseItems(cat, items);
     const tagEntries = pkTagEntries();
-    if (pickerTag && !tagEntries.some((e) => e[0] === pickerTag)) pickerTag = null; // 标签消失时清掉失效筛选
-    const tagScope = pickerTag ? tagScopeIds(pickerTag, items, byParent).idSet : null;
-    const list = tagScope ? base.filter((n) => tagScope.has(n.id)) : base;
-    return { items, byParent, byId, cat, base, list, tagEntries };
+    const existTags = new Set(tagEntries.map((e) => e[0]));
+    const unionScope = new Set();
+    for (const t of [...pickerTags]) {
+      const ts = existTags.has(t) ? tagScopeIds(t, items, byParent).idSet : null;
+      // 标签已不存在或与当前分类失去重叠 → 从多选中剔除该标签，其余仍有重叠的标签继续生效
+      if (!ts || !base.some((n) => ts.has(n.id))) { pickerTags.delete(t); continue; }
+      ts.forEach((id) => unionScope.add(id));
+    }
+    const list = pickerTags.size ? base.filter((n) => unionScope.has(n.id)) : base;
+    return { items, byParent, byId, cat, base, list, tagEntries, unionScope };
   };
 
   function updatePickerMeta() {
@@ -2349,35 +2332,34 @@ function renderEntityGraph(rootEl, refs, mentions) {
         cnt.textContent = idSet ? items.filter((n) => idSet.has(n.nodeId)).length : items.length;
       }
     });
-    // 标签胶囊条：筛选态（filter-on + ✕）与勾选态（on/part）分离表达——Linear / Material 惯例
-    const sig = tagEntries.map((e) => e[0]).join('\n');
-    if (sig !== lastPkTagSig || pickerTag !== lastPkTagFilterDom) {
+    // 标签筛选条：
+    // 1) 与当前分类无重叠的标签直接不显示；切换分类导致当前筛选标签失去重叠时由 pkFilterState 自动取消该筛选；
+    // 2) 计数固定为该标签在当前分类下的匹配总数（含子项），不随清单勾选状态变化；
+    // 3) 只有「正在按该标签筛选」时才改颜色（filter-on 仅改色，不加符号/字重变化，宽度恒定不引起换行），不用 on/part 表达勾选进度。
+    const countByTag = new Map();
+    for (const [tag] of tagEntries) {
+      const scope = tagScopeIds(tag, items, byParent).idSet;
+      let n = 0;
+      for (const it of base) if (scope.has(it.id)) n++;
+      if (n > 0) countByTag.set(tag, n);
+    }
+    const visibleTags = [...countByTag.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
+    const sig = visibleTags.map((e) => e[0] + ':' + e[1]).join('\n');
+    if (sig !== lastPkTagSig) {
       lastPkTagSig = sig;
-      lastPkTagFilterDom = pickerTag;
-      pkTagsEl.classList.toggle('hidden', !tagEntries.length);
-      pkTagsEl.innerHTML = tagEntries.length
-        ? '<span class="eg-pk-tags-label">🏷 标签</span>' + tagEntries.map(([tag]) => {
-            const active = tag === pickerTag;
-            return '<button class="atag" data-eg-pk-tag="' + esc(tag) + '">' + esc(tag) + ' <i></i>'
-              + (active ? '<span class="eg-pk-tag-x" title="仅取消标签筛选（保留已勾选事项）">✕</span>' : '') + '</button>';
-          }).join('')
+      pkTagsEl.classList.toggle('hidden', !visibleTags.length);
+      pkTagsEl.innerHTML = visibleTags.length
+        ? '<span class="eg-pk-tags-label">🏷 标签</span>' + visibleTags.map(([tag]) =>
+          '<button class="atag eg-pk-tag" data-eg-pk-tag="' + esc(tag) + '">' + esc(tag) + '<i>' + countByTag.get(tag) + '</i></button>'
+        ).join('')
         : '';
     }
     pkTagsEl.querySelectorAll('[data-eg-pk-tag]').forEach((b) => {
       const tag = b.dataset.egPkTag;
-      const scope = tagScopeIds(tag, items, byParent).idSet;
-      // 每个标签胶囊显示其在「当前分类」下的交集集合的勾选情况
-      const ids = base.filter((n) => scope.has(n.id)).map((n) => n.id);
-      const sel = ids.filter((id) => checkedIds.has(id)).length;
-      const allOn = ids.length > 0 && sel === ids.length;
-      const isFilter = tag === pickerTag;
+      const isFilter = pickerTags.has(tag);
       b.classList.toggle('filter-on', isFilter);
-      b.classList.toggle('on', allOn);
-      b.classList.toggle('part', !allOn && sel > 0);
-      const cnt = b.querySelector('i');
-      if (cnt) cnt.textContent = sel + '/' + ids.length;
-      b.title = '「' + cat.label + '」∩ 标签「' + tag + '」（含子项）：已选 ' + sel + '/' + ids.length + ' 项。'
-        + (allOn ? (isFilter ? '点击取消勾选并退出标签筛选' : '点击取消勾选该交集') : ('点击勾选该交集' + (isFilter ? '' : '并仅显示交集'))) + (isFilter ? '；点 ✕ 仅取消筛选' : '');
+      b.title = '标签「' + tag + '」在当前「' + cat.label + '」分类下可匹配 ' + countByTag.get(tag) + ' 项（含标签事项的子孙）。'
+        + (isFilter ? '已加入筛选（多标签取并集）——再点一次移出筛选（画布已勾选保持不变）' : '点击加入筛选并集，并默认勾选并集事项；可多选标签');
     });
     const bulkAll = rootEl.querySelector('[data-eg-pk-bulk="all"]');
     if (bulkAll) bulkAll.title = '勾选当前列表 ' + list.length + ' 项及其各自子孙';
@@ -2390,7 +2372,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
   function renderPickerRows() {
     const st = pkFilterState();
     const { byId, cat, list } = st;
-    const isAll = cat.id === 'all' && !pickerTag; // 仅未叠加标签的「全部」画完整树分支，过滤列表统一用 ↳ + 归属路径
+    const isAll = cat.id === 'all' && !pickerTags.size; // 仅未叠加标签的「全部」画完整树分支，过滤列表统一用 ↳ + 归属路径
     const depthOf = (n) => {
       let d = 0, cur = n, guard = 0;
       while (cur && cur.parentItemId && guard++ < 12) { d++; cur = byId.get(cur.parentItemId); }
@@ -2434,14 +2416,14 @@ function renderEntityGraph(rootEl, refs, mentions) {
         kidBadge +
         (stLabel ? '<span class="eg-pk-st">' + stLabel + '</span>' : '') +
         '</label>';
-    }).join('') : '<div class="eg-pk-empty">' + (pickerTag ? '当前「' + esc(cat.label) + '」与标签「' + esc(pickerTag) + '」无交集事项' : '该分类下暂无事项') + '</div>';
+    }).join('') : '<div class="eg-pk-empty">' + (pickerTags.size ? '当前「' + esc(cat.label) + '」与所选标签（' + esc([...pickerTags].join('、')) + '）无交集事项' : '该分类下暂无事项') + '</div>';
   }
 
   function renderPicker() {
     pickerEl.classList.toggle('hidden', !pickerOpen);
     App._egTaskListOpen = pickerOpen;
     pkCatsEl.innerHTML = PK_CATS.map((c) =>
-      '<button class="atag" data-eg-pk-cat="' + c.id + '">' + c.label + ' <i>0</i></button>'
+      '<button class="eg-pk-cat" data-eg-pk-cat="' + c.id + '"><span>' + c.label + '</span><i>0</i></button>'
     ).join('');
     updatePickerMeta();
     if (pickerOpen) renderPickerRows();
@@ -2561,39 +2543,30 @@ function renderEntityGraph(rootEl, refs, mentions) {
     const b = ev.target.closest('[data-eg-pk-tag]');
     if (!b) return;
     const tag = b.dataset.egPkTag;
-    // 点右侧 ✕：仅取消标签筛选（列表回到当前分类全量），保留画布已勾选事项（Linear / Material 筛选胶囊惯例）
-    if (ev.target.closest('.eg-pk-tag-x')) {
-      pickerTag = null;
+    // 再点已高亮标签：仅把它移出筛选集合，其余已选标签继续取并集；画布已勾选保持不变
+    if (pickerTags.has(tag)) {
+      pickerTags.delete(tag);
       updatePickerMeta();
       renderPickerRows();
-      toast('已取消标签筛选，已勾选的事项保持不变');
+      toast(pickerTags.size
+        ? '已移出标签「' + tag + '」，仍按其余 ' + pickerTags.size + ' 个标签并集筛选（画布勾选不变）'
+        : '已取消标签筛选（画布已勾选保持不变）');
       return;
     }
     const st = pkFilterState();
-    const tagInfo = tagScopeIds(tag, st.items, st.byParent);
-    const ids = st.base.filter((n) => tagInfo.idSet.has(n.id)).map((n) => n.id); // 当前分类 ∩ 标签作用域
-    const allOn = ids.length > 0 && ids.every((id) => checkedIds.has(id));
-    if (allOn) {
-      // 全选态再点：取消这批交集勾选并退出标签筛选
-      ids.forEach((id) => checkedIds.delete(id));
-      pickerTag = null;
-      persistChecked();
-      syncOrphanState();
-      renderPicker();
-      applySelectionChange();
-      toast('已取消标签「' + tag + '」在「' + st.cat.label + '」下的 ' + ids.length + ' 项勾选');
-    } else {
-      // 勾选当前分类与该标签的交集（含标签事项的子孙），同时把标签设为列表筛选条件
-      pickerTag = tag;
-      ids.forEach((id) => checkedIds.add(id));
-      persistChecked();
-      syncOrphanState();
-      renderPicker();
-      applySelectionChange();
-      toast(ids.length
-        ? '已按交集勾选「' + st.cat.label + '」∩ 标签「' + tag + '」共 ' + ids.length + ' 项（含子项）'
-        : '当前分类与标签「' + tag + '」无交集事项，点标签右侧 ✕ 可取消筛选');
-    }
+    pickerTags.add(tag);
+    // 重算含新标签在内的多标签并集，默认勾选并集命中的事项
+    const next = pkFilterState();
+    const ids = next.list.map((n) => n.id);
+    if (!ids.length) { pickerTags.delete(tag); return; } // 无重叠的标签本来就不显示，防御性兜底
+    ids.forEach((id) => checkedIds.add(id));
+    persistChecked();
+    syncOrphanState();
+    renderPicker();
+    applySelectionChange();
+    toast(pickerTags.size === 1
+      ? '已筛选并勾选「' + st.cat.label + '」∩ 标签「' + tag + '」共 ' + ids.length + ' 项（含子项）'
+      : '已按 ' + pickerTags.size + ' 个标签的并集筛选「' + st.cat.label + '」共 ' + ids.length + ' 项（含子项），新命中项已勾选');
   });
   pkListEl.addEventListener('change', (ev) => {
     const cb = ev.target.closest('input[data-eg-pk-item]');

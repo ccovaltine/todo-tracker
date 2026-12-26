@@ -553,6 +553,7 @@ const Core = (() => {
 
   /* 关系图谱数据（实体视图第三个 Tab）：纯读时派生，不落库。
      节点分两类：事项节点（nodeType='item'，id='i:'+nodeId）与实体节点（nodeType='pr'|'link'|'mention'）；
+     已放弃（status='dropped'，兼容旧 aborted）事项及其子树不进入图谱（画布与任务列表同步排除），仅被已放弃项引用的实体也不生成；
      边只有「事项 → 实体」二部引用/提及边（同一事项对同一实体多处提及合并成一条带 weight 的边，sources 保留原始出处供查看详情）。
      可选传入已算好的 refs / mentions 索引避免重复扫描。 */
   function buildEntityGraph(roots, eventLog, refs, mentions) {
@@ -562,6 +563,7 @@ const Core = (() => {
     const edges = [];
     (function walk(list, inArch, pathArr, parentId) {
       for (const n of list || []) {
+        if (n.status === 'dropped' || n.aborted) continue; // 已放弃卡片连同其子树不进图谱
         const arch = inArch || !!n.archived;
         const myPath = pathArr.concat(n.title || '');
         nodes.push({
@@ -584,20 +586,26 @@ const Core = (() => {
         edges.push({ s: 'i:' + nodeId, t: entId, kind, weight: a.weight, fields: [...a.fields] });
       }
     };
+    const liveItemIds = new Set(nodes.map((n) => n.id));
+    const liveSources = (list) => (list || []).filter((s) => liveItemIds.has('i:' + s.nodeId));
     for (const r of refIdx) {
+      const sources = liveSources(r.sources);
+      if (!sources.length) continue; // 仅剩已放弃事项的引用实体不显示
       nodes.push({
         id: 'r:' + r.key, nodeType: r.kind === 'pr' ? 'pr' : 'link', label: r.label,
         sub: r.url, url: r.url, count: r.count, lastAt: r.lastAt || 0,
-        sources: r.sources, hasRel: false,
+        sources, hasRel: false,
       });
-      addEntityEdges('r:' + r.key, r.sources, 'ref');
+      addEntityEdges('r:' + r.key, sources, 'ref');
     }
     for (const m of menIdx) {
+      const sources = liveSources(m.sources);
+      if (!sources.length) continue;
       nodes.push({
         id: 'm:' + m.token, nodeType: 'mention', label: m.label, token: m.token,
-        count: m.count, lastAt: m.lastAt || 0, sources: m.sources, hasRel: false,
+        count: m.count, lastAt: m.lastAt || 0, sources, hasRel: false,
       });
-      addEntityEdges('m:' + m.token, m.sources, 'mention');
+      addEntityEdges('m:' + m.token, sources, 'mention');
     }
     const nodeMap = new Map(nodes.map((n) => [n.id, n]));
     for (const e of edges) {
@@ -611,8 +619,9 @@ const Core = (() => {
       edges: validEdges,
       stats: {
         treeNodes: nodes.filter((n) => n.nodeType === 'item').length,
-        refCount: refIdx.length, prCount: refIdx.filter((r) => r.kind === 'pr').length,
-        mentionCount: menIdx.length, edgeCount: validEdges.length,
+        refCount: nodes.filter((n) => n.nodeType === 'pr' || n.nodeType === 'link').length,
+        prCount: nodes.filter((n) => n.nodeType === 'pr').length,
+        mentionCount: nodes.filter((n) => n.nodeType === 'mention').length, edgeCount: validEdges.length,
         relatedItems: nodes.filter((n) => n.nodeType === 'item' && n.hasRel).length,
       },
     };
