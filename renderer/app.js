@@ -874,7 +874,23 @@ function tagBarHtml(mode) {
 
 function renderList() {
   const box = document.getElementById('task-list');
-  if (App.view === 'entity') { renderEntityView(); return; }
+  if (App.view === 'entity') {
+    // 图谱 Tab 已运行时只做数据增量刷新：避免详情面板收起/标题编辑触发的 renderList 销毁画布、丢失视角与选中状态
+    if (entityTab() === 'graph' && App._egActiveCtl && !App._egActiveCtl._cy.destroyed() && document.getElementById('eg-root')) {
+      const refsNow = Core.collectRefIndex(App.state.roots, App.state.eventLog);
+      const menNow = Core.collectMentionIndex(App.state.roots, App.state.eventLog);
+      document.querySelectorAll('[data-ent-tab]').forEach((b) => {
+        const cnt = b.querySelector('i');
+        if (cnt && b.dataset.entTab === 'refs') cnt.textContent = refsNow.length;
+        if (cnt && b.dataset.entTab === 'mentions') cnt.textContent = menNow.length;
+      });
+      App._egActiveCtl.refreshData(refsNow, menNow);
+      return;
+    }
+    renderEntityView(); return;
+  }
+  destroyEntityGraph();
+  box.classList.remove('tl-graph');
   const roots = visibleRoots();
   const tag = viewTag();
   const tagBar = App.view === 'archived' ? tagBarHtml('bar') : '';
@@ -949,9 +965,10 @@ function refresh() {
   renderSidebar();
 }
 
-/* ---------- 「实体」视图（引用 #URL / 提及 @token 两个 Tab） ---------- */
+/* ---------- 「实体」视图（引用 #URL / 提及 @token / 图谱 三个 Tab） ---------- */
 function entityTab() {
-  return App.state.settings.entityTab === 'mentions' ? 'mentions' : 'refs';
+  const t = App.state.settings.entityTab;
+  return t === 'mentions' || t === 'graph' ? t : 'refs';
 }
 function openNodeDetailById(nodeId) {
   const t = getTask(nodeId);
@@ -959,7 +976,7 @@ function openNodeDetailById(nodeId) {
   App.selectedId = nodeId;
   Detail.render(t);
 }
-function entitySourceHtml(s, i) {
+function entitySourceHtml(s, i, compact) {
   const path = (s.pathTitles || []).slice(0, -1).map(esc).join(' <i>›</i> ');
   // 出处徽标只表达来源类型（标题 / 备注 / 等待对象），不写时间：跨天汇集时零碎 HH:MM 噪音大；
   // 备注的具体发生时间放到行悬停 tooltip 里按需查看（Notion / Linear 反向链接列表的克制做法）
@@ -969,38 +986,45 @@ function entitySourceHtml(s, i) {
     : s.field === 'waiting_on'
       ? '<span class="es-badge wait">等待对象</span>'
       : '<span class="es-badge note">备注</span>';
+  const snipText = s.snippet.length > (compact ? 64 : 120) ? s.snippet.slice(0, compact ? 64 : 120) + '…' : s.snippet;
+  // 紧凑模式（图谱出处浮层）：标题命中的 snippet 就是标题本身，不再重复显示一遍
+  const snip = compact && s.field === 'title' ? '' : `<div class="es-snip">${esc(snipText)}</div>`;
   return `<div class="es-row" data-es-idx="${i}" role="button" tabindex="0" title="打开该事项详情${s.nodeArchived ? '（已归档）' : ''}${tipTime}">
     <div class="es-head">${badge}${path ? `<span class="es-path">${path} <i>›</i></span>` : ''}<b class="es-node">${esc(s.nodeTitle)}</b>
       ${s.nodeArchived ? '<span class="es-arch">已归档</span>' : ''}
       <span class="es-open">详情 ›</span></div>
-    <div class="es-snip">${esc(s.snippet.length > 120 ? s.snippet.slice(0, 120) + '…' : s.snippet)}</div>
+    ${snip}
   </div>`;
 }
 function renderEntityView() {
   const box = document.getElementById('task-list');
+  destroyEntityGraph();
   const tab = entityTab();
   const refs = Core.collectRefIndex(App.state.roots, App.state.eventLog);
   const mentions = Core.collectMentionIndex(App.state.roots, App.state.eventLog);
-  const q = (App._entityQuery || '').toLowerCase();
   const kind = App._entityKind || 'all';
+  box.classList.toggle('tl-graph', tab === 'graph');
   box.innerHTML = `
     <div class="entity-wrap">
       <div class="entity-bar">
         <div class="entity-tabs" role="tablist">
           <button class="entity-tab ${tab === 'refs' ? 'on' : ''}" data-ent-tab="refs" role="tab" aria-selected="${tab === 'refs'}">⛓ 引用 <i>${refs.length}</i></button>
           <button class="entity-tab ${tab === 'mentions' ? 'on' : ''}" data-ent-tab="mentions" role="tab" aria-selected="${tab === 'mentions'}">@ 提及 <i>${mentions.length}</i></button>
+          <button class="entity-tab ${tab === 'graph' ? 'on' : ''}" data-ent-tab="graph" role="tab" aria-selected="${tab === 'graph'}">◉ 图谱</button>
         </div>
         ${tab === 'refs' ? `<div class="entity-kinds">
           <button class="atag ${kind === 'all' ? 'on' : ''}" data-ent-kind="all">全部</button>
           <button class="atag ${kind === 'pr' ? 'on' : ''}" data-ent-kind="pr">PR</button>
           <button class="atag ${kind === 'link' ? 'on' : ''}" data-ent-kind="link">链接</button>
         </div>` : ''}
-        <input type="search" id="entity-search" class="entity-search" placeholder="${tab === 'refs' ? '筛选链接 / 短名 / 来源事项…' : '筛选 @人名 / 来源事项…'}" value="${esc(App._entityQuery || '')}">
+        <input type="search" id="entity-search" class="entity-search" placeholder="${tab === 'refs' ? '筛选链接 / 短名 / 来源事项…' : tab === 'mentions' ? '筛选 @人名 / 来源事项…' : '在图谱中定位事项 / PR / @人名…'}" value="${esc(App._entityQuery || '')}">
       </div>
       <div class="entity-hint">${tab === 'refs'
         ? '在标题、备注或等待对象中写 <b>#https://…</b> 即自动收录引用；同一链接多次出现自动合并，跨仓库同编号 PR 自动带 org/repo 前缀。'
-        : '在标题、备注或等待对象（waiting_on）中写 <b>@人名</b> 即自动收录提及；邮箱里的 @域名（如 name@huawei.com）不计入。'}</div>
-      <div id="entity-cards"></div>
+        : tab === 'mentions'
+          ? '在标题、备注或等待对象（waiting_on）中写 <b>@人名</b> 即自动收录提及；邮箱里的 @域名（如 name@huawei.com）不计入。'
+          : '事项节点连接其标题、备注、等待对象里出现的 #链接 与 @人名；<b>点事项直达详情并居中</b>，点实体在节点旁查看出处；「任务列表」可勾选展示事项。'}</div>
+      ${tab === 'graph' ? '<div id="eg-root"></div>' : '<div id="entity-cards"></div>'}
     </div>`;
   const cardsBox = document.getElementById('entity-cards');
   const drawCards = () => {
@@ -1063,10 +1087,16 @@ function renderEntityView() {
       row.onkeydown = (ev) => { if (ev.key === 'Enter' && ev.target === row) { ev.preventDefault(); openSrc(); } };
     });
   };
-  drawCards();
+  let egCtl = null;
+  if (tab === 'graph') {
+    egCtl = renderEntityGraph(document.getElementById('eg-root'), refs, mentions);
+  } else {
+    drawCards();
+  }
   box.querySelectorAll('[data-ent-tab]').forEach((btn) => {
     btn.onclick = () => {
-      const next = btn.dataset.entTab === 'mentions' ? 'mentions' : 'refs';
+      const raw = btn.dataset.entTab;
+      const next = raw === 'mentions' || raw === 'graph' ? raw : 'refs';
       if (next === entityTab()) return;
       App.state.settings.entityTab = next;
       App._entityQuery = '';
@@ -1080,8 +1110,1595 @@ function renderEntityView() {
   const esInput = document.getElementById('entity-search');
   esInput.addEventListener('input', () => {
     App._entityQuery = esInput.value.trim();
-    drawCards(); // 只重绘卡片容器，保留搜索框焦点与光标
+    if (egCtl) egCtl.setQuery(App._entityQuery); // 图谱只改样式类，不重建节点/输入框
+    else drawCards(); // 只重绘卡片容器，保留搜索框焦点与光标
   });
+}
+
+/* 图谱 Tab：基于 Cytoscape.js + fCoSE（本地 vendor，无网络依赖）。
+   - 绘图、命中检测、滚轮缩放/平移、节点拖拽全部由 Cytoscape 引擎负责（不再手写 SVG 力导向与指针捕获）；
+   - 布局用 fCoSE（避免重叠 + 标签宽度计入占位 + 连通分量打包）或内置 breadthfirst 左右分层（减少二部图交叉）；
+   - 三类节点颜色/形状强区分：事项 = 中性白灰卡片（小圆角矩形），引用(PR/链接) = 蓝色胶囊，@人名 = 暖琥珀橙胶囊；
+     悬停/选中只改描边宽度与颜色，不改节点透明度；搜索 dim 仅作用于搜索过滤；
+   - 配色通过 getComputedStyle 读取主题变量并混色成具体 rgb()（Cytoscape 画布不解析 CSS var()），主题切换自动重应用。 */
+function destroyEntityGraph() {
+  if (App._egActiveCtl) {
+    try { App._egActiveCtl.destroy(); } catch (e) {}
+    App._egActiveCtl = null;
+  }
+}
+
+function renderEntityGraph(rootEl, refs, mentions) {
+  if (!rootEl || typeof cytoscape !== 'function') {
+    if (rootEl) rootEl.innerHTML = '<div class="empty-hint">图谱引擎未加载（vendor/cytoscape 缺失）</div>';
+    return null;
+  }
+  const graph = Core.buildEntityGraph(App.state.roots, App.state.eventLog, refs, mentions);
+  let baseNodes = graph.nodes, baseEdges = graph.edges;
+  let baseById = new Map(baseNodes.map((n) => [n.id, n]));
+  const defaults = { ref: true, mention: true, hier: true, co: false, orphan: false };
+  const state = Object.assign({}, defaults, App._egLayers || {}, { q: App._entityQuery || '' });
+  App._egLayers = { ref: state.ref, mention: state.mention, hier: state.hier, co: state.co, orphan: state.orphan };
+  const allItems = () => baseNodes.filter((n) => n.nodeType === 'item');
+  // 根事项家族分组：rootId -> 该根事项及全部子孙事项（DFS 序，根在首位）
+  const familyRootId = (n) => {
+    let cur = n, guard = 0;
+    while (cur && cur.parentItemId && guard++ < 50) {
+      const p = baseById.get(cur.parentItemId);
+      if (!p || p.nodeType !== 'item') break;
+      cur = p;
+    }
+    return cur ? cur.id : n.id;
+  };
+  const buildFamilies = () => {
+    const fams = new Map();
+    for (const n of allItems()) {
+      const rid = familyRootId(n);
+      if (!fams.has(rid)) fams.set(rid, []);
+      fams.get(rid).push(n);
+    }
+    return fams;
+  };
+  const famHasRel = (list) => list.some((n) => n.hasRel);
+  // 勾选集合：最小显示单元 = 根事项 + 其整棵树；树下任一事项有关联就整棵默认勾选。
+  // 用户手动勾选结果会话内记忆，renderList/切换 Tab 不丢。
+  const checkedIds = new Set();
+  if (Array.isArray(App._egCheckedIds)) {
+    const valid = new Set(allItems().map((n) => n.id));
+    for (const id of App._egCheckedIds) if (valid.has(id)) checkedIds.add(id);
+  } else {
+    for (const list of buildFamilies().values()) {
+      if (famHasRel(list)) for (const n of list) checkedIds.add(n.id);
+    }
+  }
+  const persistChecked = () => { App._egCheckedIds = Array.from(checkedIds); };
+  persistChecked();
+  // 「无关联事项孤点」= 整棵都没有 #链接/@人名 的独立树，开关也按整棵树联动
+  const syncOrphanState = () => {
+    const unrelated = Array.from(buildFamilies().values()).filter((list) => !famHasRel(list));
+    state.orphan = unrelated.some((list) => list.some((n) => checkedIds.has(n.id)));
+    App._egLayers.orphan = state.orphan;
+  };
+  syncOrphanState();
+  let pickerOpen = !!App._egTaskListOpen;
+  let pickerCat = App._egPickerCat || 'all';
+  let pickerTag = null; // 当前生效的标签筛选（与状态分类取交集；null = 不按标签过滤）
+  const layoutState = { mode: App._egLayout === 'layered' ? 'layered' : 'fcose' };
+  App._egLayout = layoutState.mode;
+
+  rootEl.innerHTML = `
+    <div class="eg-wrap">
+      <div class="eg-toolbar">
+        <div class="eg-chips">
+          <button class="atag" data-eg-layer="ref">🔗 引用连线</button>
+          <button class="atag" data-eg-layer="mention">@ 提及连线</button>
+          <button class="atag" data-eg-layer="hier">父子层级线</button>
+          <button class="atag" data-eg-layer="co">事项共现虚线</button>
+          <button class="atag" data-eg-layer="orphan">无关联事项孤点</button>
+        </div>
+        <div class="eg-actions">
+          <span class="eg-stats"></span>
+          <div class="entity-tabs eg-layout-tabs" role="group" aria-label="布局方式">
+            <button class="entity-tab" data-eg-layout="fcose" title="fCoSE 防重叠力导向布局">力导向</button>
+            <button class="entity-tab" data-eg-layout="layered" title="实体在左、事项在右分层排布并按关联重心排序，减少交叉">分层</button>
+          </div>
+          <button class="ec-btn" data-eg-act="fit">适应视图</button>
+          <button class="ec-btn" data-eg-act="relayout">重新排版</button>
+          <button class="atag eg-picker-toggle" data-eg-act="picker" title="右侧打开任务列表，勾选要在图谱中展示的事项">☑ 任务列表</button>
+        </div>
+      </div>
+      <div class="eg-stage-wrap">
+        <div class="eg-canvas-holder">
+          <div class="eg-canvas"></div>
+          <div class="eg-empty hidden"></div>
+          <div class="eg-tip hidden"></div>
+          <div class="eg-legend">
+            <span><span class="eg-dot ref"></span>引用</span>
+            <span><span class="eg-dot mention"></span>@人名</span>
+            <span><span class="eg-dot item-root"></span>主事项</span>
+            <span><span class="eg-dot item-child"></span>二级 ↳</span>
+            <span><span class="eg-dot item-grand"></span>三级 └</span>
+          </div>
+          <div class="eg-pop hidden"></div>
+        </div>
+        <aside class="eg-picker hidden">
+          <div class="eg-pk-head">
+            <div class="eg-pk-title-row">
+              <span class="eg-pk-title">展示事项</span>
+              <span class="eg-pk-count"></span>
+              <button class="eg-pk-close" title="收起任务列表" aria-label="收起任务列表">✕</button>
+            </div>
+            <div class="eg-pk-tools">
+              <button class="ec-btn" data-eg-pk-bulk="all" title="勾选当前列表全部事项（含各自子孙）">全选</button>
+              <button class="ec-btn" data-eg-pk-bulk="none" title="取消全部已勾选事项">清空</button>
+              <span class="eg-pk-tip">打勾即展示在图谱</span>
+            </div>
+            <div class="eg-pk-cats"></div>
+            <div class="eg-pk-tags hidden"></div>
+          </div>
+          <div class="eg-pk-list"></div>
+        </aside>
+      </div>
+    </div>`;
+
+  const stageWrap = rootEl.querySelector('.eg-stage-wrap');
+  const canvasHolder = rootEl.querySelector('.eg-canvas-holder');
+  const canvasBox = rootEl.querySelector('.eg-canvas');
+  const pickerEl = rootEl.querySelector('.eg-picker');
+  const pkCatsEl = rootEl.querySelector('.eg-pk-cats');
+  const pkTagsEl = rootEl.querySelector('.eg-pk-tags');
+  const pkListEl = rootEl.querySelector('.eg-pk-list');
+  const pkCountEl = rootEl.querySelector('.eg-pk-count');
+  const statsEl = rootEl.querySelector('.eg-stats');
+  const popEl = rootEl.querySelector('.eg-pop');
+  const emptyEl = rootEl.querySelector('.eg-empty');
+  const tipEl = rootEl.querySelector('.eg-tip');
+  let selectedId = null;
+  let popNodeId = null;
+  let followNodeId = null;
+  let autoFitUntil = 0;
+  let lastDragTs = 0;
+  let destroyed = false;
+
+  /* ---------- 颜色工具：解析主题变量为 RGB 并混色（Cytoscape 只接受具体颜色值） ---------- */
+  function parseRgb(str) {
+    str = String(str || '').trim();
+    if (str[0] === '#') {
+      let h = str.slice(1);
+      if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+      const n = parseInt(h.slice(0, 6), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+    const m = str.match(/[\d.]+/g);
+    if (m && m.length >= 3) return [Number(m[0]), Number(m[1]), Number(m[2])];
+    return [128, 128, 128];
+  }
+  function mixRgb(c1, c2, t) {
+    const a = Array.isArray(c1) ? c1 : parseRgb(c1);
+    const b = Array.isArray(c2) ? c2 : parseRgb(c2);
+    const v = a.map((x, i) => Math.round(x + (b[i] - x) * t));
+    return 'rgb(' + v[0] + ',' + v[1] + ',' + v[2] + ')';
+  }
+  function palette() {
+    const cs = getComputedStyle(document.documentElement);
+    const get = (k) => cs.getPropertyValue(k).trim();
+    const dark = document.documentElement.dataset.themeBase === 'dark';
+    const bg = parseRgb(get('--bg')), panel = parseRgb(get('--panel')), panel2 = parseRgb(get('--panel-2') || get('--panel'));
+    const text = parseRgb(get('--text')), text3 = parseRgb(get('--text-3'));
+    const accent = parseRgb(get('--accent')), p1 = parseRgb(get('--p1') || '#f59e0b');
+    const isOneNote = (document.documentElement.dataset.theme || '') === 'onenote';
+    // 常规主题：参考 Notion / Linear / Obsidian 分组的莫兰迪低饱和色阶，二级雾青绿(sage)，三级暖杏米(apricot-sand)
+    // OneNote 主题：紫色品牌色与绿+黄冷暖冲突，改用 OneNote 原生 Fluent 同族冷色色板——品牌紫(--accent #7719AA)、
+    // OneNote 超链接蓝(--p2 #0078D4)、Fluent 柔紫罗兰(--purple #8764B8)，全部取自 OneNote 主题自身变量
+    const sage = [95, 143, 134], stone = [168, 132, 98];
+    const oneBlue = parseRgb(get('--p2') || '#0078d4'), oneLav = parseRgb(get('--purple') || '#8764b8');
+    const pal = {
+      dark, bg, panel, panel2, text, text3, accent, p1, isOneNote,
+      panelCss: 'rgb(' + panel.join(',') + ')', panel2Css: 'rgb(' + panel2.join(',') + ')',
+      textCss: 'rgb(' + text.join(',') + ')', text3Css: 'rgb(' + text3.join(',') + ')',
+      accentCss: 'rgb(' + accent.join(',') + ')',
+      itemBorder: mixRgb(text3, panel, 0.15),
+      rootFill: dark ? mixRgb(accent, panel, 0.78) : mixRgb(accent, panel, 0.86),
+      rootBorder: dark ? mixRgb(accent, '#ffffff', 0.3) : 'rgb(' + accent.join(',') + ')',
+      rootSelFill: dark ? mixRgb(accent, panel, 0.7) : mixRgb(accent, panel, 0.79),
+      rootSelBorder: dark ? mixRgb(accent, '#ffffff', 0.3) : 'rgb(' + accent.join(',') + ')',
+      rootText: dark ? '#eef2ff' : mixRgb(accent, [22, 28, 48], 0.62),
+      // 二级子项 = 低饱和雾青绿 sage 实心卡；三级子项 = 低饱和暖杏米 stone 实线小胶囊
+      childFill: dark ? mixRgb(sage, panel, 0.72) : mixRgb(sage, panel, 0.84),
+      childBorder: dark ? mixRgb(sage, '#ffffff', 0.14) : mixRgb(sage, panel, 0.28),
+      childText: dark ? mixRgb(sage, '#ffffff', 0.58) : mixRgb(sage, '#15352c', 0.58),
+      grandFill: dark ? mixRgb(stone, panel, 0.72) : mixRgb(stone, panel, 0.85),
+      grandBorder: dark ? mixRgb(stone, '#ffffff', 0.18) : mixRgb(stone, panel, 0.3),
+      grandText: dark ? mixRgb(stone, '#f7efe4', 0.6) : mixRgb(stone, '#3d2917', 0.5),
+      refFill: mixRgb(accent, panel, dark ? 0.78 : 0.86),
+      refBorder: 'rgb(' + accent.join(',') + ')',
+      refText: dark ? mixRgb(accent, '#ffffff', 0.38) : mixRgb(accent, '#10224a', 0.32),
+      menFill: mixRgb(p1, panel, dark ? 0.78 : 0.86),
+      menBorder: dark ? mixRgb(p1, '#ffffff', 0.15) : mixRgb(p1, '#92400e', 0.32),
+      menText: dark ? '#fcd34d' : '#b45309',
+      refEdge: mixRgb(accent, bg, dark ? 0.32 : 0.36),
+      menEdge: mixRgb(p1, bg, dark ? 0.3 : 0.32),
+      hierEdge: mixRgb(text3, bg, 0.35),
+      coEdge: mixRgb(text3, bg, 0.3),
+    };
+    if (isOneNote) {
+      Object.assign(pal, {
+        rootFill: mixRgb(accent, panel, 0.85),
+        rootBorder: 'rgb(' + accent.join(',') + ')',
+        rootSelFill: mixRgb(accent, panel, 0.77),
+        rootSelBorder: 'rgb(' + accent.join(',') + ')',
+        rootText: '#3e1c63',
+        // 二级 = OneNote 超链接蓝 #0078D4 浅蓝卡；三级 = Fluent 柔紫罗兰 #8764B8 浅紫胶囊
+        childFill: mixRgb(oneBlue, panel, 0.87),
+        childBorder: mixRgb(oneBlue, panel, 0.46),
+        childText: mixRgb(oneBlue, '#0d2c4f', 0.38),
+        grandFill: mixRgb(oneLav, panel, 0.85),
+        grandBorder: mixRgb(oneLav, panel, 0.38),
+        grandText: mixRgb(oneLav, '#2e1d4a', 0.52),
+      });
+    }
+    return pal;
+  }
+  const FONT = 'system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif';
+  function buildStyle() {
+    const P = palette();
+    return cytoscape.stylesheet()
+      .selector('node').style({
+        shape: 'round-rectangle', 'corner-radius': 16,
+        width: 'data(w)', height: 'data(h)', label: 'data(disp)',
+        'font-family': FONT, 'font-size': 12, 'font-weight': '500',
+        'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'none',
+        'border-width': 1.6, 'overlay-opacity': 0,
+        'transition-property': 'opacity', 'transition-duration': 120,
+      })
+      .selector('node.item').style({
+        'corner-radius': 8, 'background-color': P.rootFill, 'border-color': P.rootBorder, 'color': P.rootText,
+        width: 'data(w)', height: 'data(h)', 'font-weight': 700, 'font-size': 12.5,
+        'border-width': 2, 'border-style': 'solid',
+      })
+      .selector('node.item.root').style({
+        'corner-radius': 8, 'background-color': P.rootFill, 'border-color': P.rootBorder, 'color': P.rootText,
+        'font-weight': 700, 'font-size': 12.5, 'border-style': 'double', 'border-width': 5.4,
+      })
+      .selector('node.item.child').style({
+        'corner-radius': 6, 'background-color': P.childFill, 'border-color': P.childBorder, 'color': P.childText,
+        'font-weight': 500, 'font-size': 11.5, 'border-width': 1.2, 'border-style': 'solid',
+      })
+      .selector('node.item.grand').style({
+        'corner-radius': 5, 'background-color': P.grandFill, 'border-color': P.grandBorder, 'color': P.grandText,
+        'font-weight': 500, 'font-size': 11, 'border-width': 1.2, 'border-style': 'solid',
+      })
+      .selector('node.pr').style({
+        'background-color': P.refFill, 'border-color': P.refBorder, 'color': P.refText, height: 30,
+      })
+      .selector('node.link').style({
+        'background-color': P.refFill, 'border-color': P.refBorder, 'color': P.refText, height: 30,
+      })
+      .selector('node.mention').style({
+        'background-color': P.menFill, 'border-color': P.menBorder, 'color': P.menText, height: 30,
+      })
+      .selector('node.hovered').style({
+        'border-color': P.accentCss, 'border-width': 2.8, 'overlay-opacity': 0,
+      })
+      .selector('node.sel').style({
+        'border-color': P.accentCss, 'border-width': 2.8, 'overlay-opacity': 0,
+      })
+      .selector('node:selected').style({
+        'border-color': P.accentCss, 'border-width': 2.8, 'overlay-opacity': 0,
+      })
+      .selector('node:selected').style({
+        'background-color': P.panelCss,
+      })
+      .selector('node.pr:selected').style({
+        'background-color': P.refFill,
+      })
+      .selector('node.link:selected').style({
+        'background-color': P.refFill,
+      })
+      .selector('node.mention:selected').style({
+        'background-color': P.menFill,
+      })
+      // 主事项选中/悬停时保持双层实线边框，不被通用的 2.8px 单边框覆盖
+      .selector('node.item.root:selected').style({
+        'background-color': P.rootSelFill, 'border-color': P.rootSelBorder, 'border-style': 'double', 'border-width': 6,
+      })
+      .selector('node.item.root.hovered').style({
+        'border-color': P.rootSelBorder, 'border-style': 'double', 'border-width': 6,
+      })
+      .selector('node.item.root.sel').style({
+        'border-color': P.rootSelBorder, 'border-style': 'double', 'border-width': 6,
+      })
+      // 事项不按归档状态改样式（统一按根/二级/三级层级样式展示），归档信息仅在悬停提示中附带
+      .selector('node:active').style({ 'overlay-opacity': 0 })
+      .selector('edge').style({
+        'curve-style': 'bezier', 'target-arrow-shape': 'none', 'source-arrow-shape': 'none',
+        width: 'data(sw)', 'overlay-opacity': 0,
+        'transition-property': 'opacity', 'transition-duration': 120,
+      })
+      .selector('edge.ref').style({ 'line-color': P.refEdge })
+      .selector('edge.mention').style({ 'line-color': P.menEdge })
+      .selector('edge.hier').style({ 'line-color': P.hierEdge, 'line-style': 'dashed', 'line-dash-pattern': [5, 5] })
+      .selector('edge.co').style({ 'line-color': P.coEdge, 'line-style': 'dotted', 'line-dash-pattern': [2, 4] })
+      .selector('node.dim').style({ opacity: 0.36 })
+      .selector('edge.dim-edge').style({ opacity: 0.12 });
+  }
+
+  /* 按像素宽截断文本，避免长英文/URL 撑出超宽胶囊，同时避免 CJK 标签宽度估算偏松 */
+  function textWidth(s, scale) {
+    const k = scale || 1;
+    let w = 0;
+    for (const ch of s) w += (ch.codePointAt(0) > 255 ? 12 : 6.8) * k;
+    return w;
+  }
+  function pillShape(label, opts) {
+    const o = opts || {};
+    const maxText = o.maxText || 186, scale = o.scale || 1, pad = o.pad || 30, minW = o.minW || 74;
+    let disp = label, tw = textWidth(label, scale);
+    if (tw > maxText) {
+      let acc = '';
+      for (const ch of label) {
+        if (textWidth(acc + ch, scale) + 12 > maxText) break;
+        acc += ch;
+      }
+      disp = acc + '…';
+      tw = textWidth(disp, scale);
+    }
+    return { disp, w: Math.max(minW, Math.round(tw + pad)), h: o.h || 30 };
+  }
+
+  const cy = cytoscape({
+    container: canvasBox,
+    elements: [],
+    style: buildStyle(),
+    layout: { name: 'preset' },
+    minZoom: 0.15, maxZoom: 2,
+    boxSelectionEnabled: false, selectionType: 'single',
+    autoungrabify: false, autounselectify: false,
+    touchTapThreshold: 8,
+  });
+
+  function computeElements() {
+    const visible = new Map();
+    for (const n of baseNodes) {
+      if (n.nodeType === 'item' && checkedIds.has(n.id)) visible.set(n.id, n);
+    }
+    for (const e of baseEdges) {
+      if (!visible.has(e.s)) continue;
+      if ((e.kind === 'ref' && state.ref) || (e.kind === 'mention' && state.mention)) {
+        const t = baseById.get(e.t);
+        if (t) visible.set(t.id, t);
+      }
+    }
+    const activeEntity = new Set();
+    for (const n of visible.values()) if (n.nodeType !== 'item') activeEntity.add(n.id);
+    const depthCache = new Map();
+    const itemDepthOf = (n) => {
+      if (depthCache.has(n.id)) return depthCache.get(n.id);
+      let d = 0, cur = n, guard = 0;
+      while (cur && cur.parentItemId && guard++ < 50) {
+        const p = baseById.get(cur.parentItemId);
+        if (!p || p.nodeType !== 'item') break;
+        d++; cur = p;
+      }
+      depthCache.set(n.id, d);
+      return d;
+    };
+    const visIds = new Set([...visible.keys()]);
+    const els = [];
+    for (const n of visible.values()) {
+      let shortLabel = n.label;
+      if (n.nodeType === 'link') {
+        // 链接实体默认以「域名/路径前缀」命名，多个同站链接前缀相同会撞脸；展示标签改用「…/末段路径」一眼区分
+        try {
+          const u = new URL(n.sub || n.label);
+          const segs = u.pathname.split('/').filter(Boolean);
+          if (segs.length) {
+            let tail = decodeURIComponent(segs[segs.length - 1]);
+            if (tail.length > 22) tail = tail.slice(0, 21) + '…';
+            shortLabel = '…/' + tail;
+          }
+        } catch (e) { /* 非标准 URL 保留原标签 */ }
+      } else if (n.nodeType === 'item') {
+        // 事项胶囊去掉 #http(s):// 标记（链接已由蓝色实体节点表达），保留事项名与 @人名，避免一排同前缀的长 URL 胶囊
+        const cleaned = n.label.replace(/#[a-z][a-z0-9+.-]*:\/\/\S+/gi, ' ').replace(/[ \t]{2,}/g, ' ').replace(/[：:，,、；;]\s*([@\n]|$)/g, '$1').trim();
+        if (cleaned) shortLabel = cleaned.replace(/\s+$/g, '');
+      }
+      const isItem = n.nodeType === 'item';
+      const isRoot = isItem && !n.parentItemId;
+      const depth = isItem ? itemDepthOf(n) : 0;
+      const isGrand = isItem && depth >= 2;
+      const isChild = isItem && !isRoot;
+      const shape = isGrand
+        ? pillShape('└ ' + shortLabel, { maxText: 140, scale: 0.9, pad: 20, minW: 60, h: 24 })
+        : isChild
+          ? pillShape('↳ ' + shortLabel, { maxText: 152, scale: 0.96, pad: 22, minW: 72, h: 27 })
+          : isRoot
+            ? pillShape(shortLabel, { maxText: 210, pad: 34, minW: 96, h: 36 })
+            : pillShape(shortLabel);
+      const cls = isItem
+        ? 'item ' + (isRoot ? 'root' : isGrand ? 'child grand' : 'child lv1') + (n.archived ? ' arch' : '')
+        : n.nodeType; // 'pr' | 'link' | 'mention'
+      els.push({
+        group: 'nodes',
+        data: { id: n.id, label: n.label, sub: n.sub || '', path: n.path || '', nodeId: n.nodeId || null, w: shape.w, h: n.nodeType === 'item' ? shape.h : 30, disp: shape.disp },
+        classes: cls,
+      });
+    }
+    const pushEdge = (s, t, kind, weight) => {
+      els.push({
+        group: 'edges',
+        data: { id: kind + '|' + s + '|' + t, source: s, target: t, kind, sw: kind === 'ref' || kind === 'mention' ? Math.min(3.6, 1.2 + (weight || 1) * 0.45) : 1.2 },
+        classes: kind,
+      });
+    };
+    for (const e of baseEdges) {
+      if ((e.kind === 'ref' && !state.ref) || (e.kind === 'mention' && !state.mention)) continue;
+      if (visIds.has(e.s) && visIds.has(e.t)) pushEdge(e.s, e.t, e.kind, e.weight);
+    }
+    if (state.hier) {
+      for (const n of visible.values()) if (n.parentItemId && visIds.has(n.parentItemId)) pushEdge(n.parentItemId, n.id, 'hier', 1);
+    }
+    if (state.co) {
+      const byEnt = new Map();
+      for (const e of baseEdges) {
+        if (!visIds.has(e.s) || !activeEntity.has(e.t)) continue;
+        if (!byEnt.has(e.t)) byEnt.set(e.t, []);
+        byEnt.get(e.t).push(e.s);
+      }
+      const pairSeen = new Set();
+      for (const list of byEnt.values()) {
+        for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+          const a = list[i] < list[j] ? list[i] + '|' + list[j] : list[j] + '|' + list[i];
+          if (pairSeen.has(a)) continue;
+          pairSeen.add(a);
+          pushEdge(list[i], list[j], 'co', 1);
+        }
+      }
+    }
+    return els;
+  }
+
+  // 自动适应视图的缩放上限：勾选节点很少时不再无限制放大到 3~4 倍导致卡片虚大
+  const FIT_MAX_ZOOM = 1.3;
+  function fitGraph() {
+    if (destroyed || !cy.elements().length) return;
+    cy.resize();
+    // 图例已是窄矮横条，不再做图例避让，直接全图居中铺满画布（四周留 26px 边距）
+    cy.fit(cy.elements(), 26);
+    if (cy.zoom() > FIT_MAX_ZOOM) {
+      // 以可视画布中心为锚点压回上限，保持 fit 后的居中位置不偏移
+      cy.zoom({ level: FIT_MAX_ZOOM, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
+    }
+  }
+
+  /* 保持指定节点在当前剩余可视画布正中（缩放不变，仅平移；详情抽屉动画期间每帧跟随） */
+  function centerNodeInView(id) {
+    if (destroyed) return;
+    const el = cy.getElementById(id);
+    if (!el || !el.length) return;
+    cy.resize();
+    const p = el.position(), z = cy.zoom();
+    cy.pan({ x: cy.width() / 2 - p.x * z, y: cy.height() / 2 - p.y * z });
+  }
+
+  /* 对指定节点集合做纯几何最小位移去重叠（分量内部调用，不跨无关分量推挤） */
+  function separateOverlapsOn(list, pad) {
+    const ns = list || cy.nodes().toArray();
+    const n = ns.length;
+    if (n < 2) return;
+    const padPx = pad == null ? 10 : pad;
+    const px = ns.map((x) => x.position('x')), py = ns.map((x) => x.position('y'));
+    const ws = ns.map((x) => (x.data('w') || 80) + 6), hs = ns.map((x) => (x.data('h') || 32) + 6); // +6 覆盖双层框外扩与边框余量
+    for (let iter = 0; iter < 90; iter++) {
+      let moved = false;
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          const hw = (ws[i] + ws[j]) / 2 + padPx;
+          const hh = (hs[i] + hs[j]) / 2 + padPx;
+          const dx = px[j] - px[i], dy = py[j] - py[i];
+          const ox = hw - Math.abs(dx), oy = hh - Math.abs(dy);
+          if (ox > 0 && oy > 0) {
+            moved = true;
+            if (ox < oy) {
+              const s = (dx >= 0 ? 1 : -1) * (ox / 2 + 0.2);
+              px[i] -= s; px[j] += s;
+            } else {
+              const s = (dy >= 0 ? 1 : -1) * (oy / 2 + 0.2);
+              py[i] -= s; py[j] += s;
+            }
+          }
+        }
+      }
+      if (!moved) break;
+    }
+    ns.forEach((x, i) => {
+      if (Math.abs(x.position('x') - px[i]) > 1e-4 || Math.abs(x.position('y') - py[i]) > 1e-4) x.position({ x: px[i], y: py[i] });
+    });
+  }
+
+  /* 连通分量并查集：每个连通分量独立排版后再装箱，避免不同家族互相拉扯或交叉穿插 */
+  function computeComponents() {
+    const ns = cy.nodes().toArray(), n = ns.length;
+    const parent = new Int32Array(n);
+    for (let i = 0; i < n; i++) parent[i] = i;
+    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    const idxById = new Map(ns.map((el, i) => [el.id(), i]));
+    cy.edges().forEach((e) => {
+      const a = idxById.get(e.data('source')), b = idxById.get(e.data('target'));
+      if (a === undefined || b === undefined) return;
+      const ra = find(a), rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    });
+    const groups = new Map(), edgeGroups = new Map();
+    ns.forEach((el, i) => {
+      const r = find(i);
+      if (!groups.has(r)) groups.set(r, []);
+      groups.get(r).push(el);
+    });
+    cy.edges().forEach((e) => {
+      const r = find(idxById.get(e.data('source')));
+      if (!edgeGroups.has(r)) edgeGroups.set(r, []);
+      edgeGroups.get(r).push(e);
+    });
+    const comps = [];
+    for (const [r, members] of groups.entries()) comps.push({ nodes: members, edges: edgeGroups.get(r) || [] });
+    return comps;
+  }
+
+  /* 分量包围盒测量（模型坐标，含边框/双层框与文字） */
+  function tightBoxOf(nodes) {
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (const n of nodes) {
+      const b = n.boundingBox({ includeLabels: true, includeEdges: false });
+      x1 = Math.min(x1, b.x1); y1 = Math.min(y1, b.y1);
+      x2 = Math.max(x2, b.x2); y2 = Math.max(y2, b.y2);
+    }
+    return { x1, y1, w: Math.max(1, x2 - x1), h: Math.max(1, y2 - y1) };
+  }
+
+  /* MaxRects（Best Short Side Fit）二维紧凑装箱：大分量先放，小分量/孤点自动填进大分量周围与空隙，
+     替代旧的单层货架装箱与孤点独立远列（旧法会把画布拉成宽扁带、内部大片留白）。多组目标宽度试排后选「面积小且贴近画布宽高比」者。 */
+  function packComponentBoxes(boxes, targetAspect, gapPx) {
+    if (!boxes.length) return;
+    const gap = gapPx == null ? 34 : gapPx;
+    const packs = boxes.map((b) => ({ b, pw: b.w + gap, ph: b.h + gap, px: 0, py: 0 }));
+    const totalArea = packs.reduce((s, p) => s + p.pw * p.ph, 0);
+    const baseW = Math.sqrt(totalArea * targetAspect);
+    const maxPh = Math.max(...packs.map((p) => p.ph));
+    const sumPh = packs.reduce((s, p) => s + p.ph, 0);
+    const binH = Math.max(sumPh + maxPh, 10000);
+
+    const runOne = (binW, order) => {
+      const free = [{ x: 0, y: 0, w: binW, h: binH }];
+      for (const p of order) {
+        let bestF = null, bestShort = Infinity, bestLong = Infinity, bestY = Infinity, bestX = Infinity;
+        for (const f of free) {
+          if (p.pw <= f.w && p.ph <= f.h) {
+            const lw = f.w - p.pw, lh = f.h - p.ph;
+            const shortSide = Math.min(lw, lh), longSide = Math.max(lw, lh);
+            if (shortSide < bestShort - 0.01 ||
+              (Math.abs(shortSide - bestShort) < 0.01 && (longSide < bestLong - 0.01 ||
+                (Math.abs(longSide - bestLong) < 0.01 && (f.y < bestY - 0.01 || (Math.abs(f.y - bestY) < 0.01 && f.x < bestX)))))) {
+              bestF = f; bestShort = shortSide; bestLong = longSide; bestY = f.y; bestX = f.x;
+            }
+          }
+        }
+        let rx, ry;
+        if (bestF) {
+          rx = bestF.x; ry = bestF.y;
+        } else {
+          // 当前候选宽度放不下时的兜底：追加到所有已放置矩形下方（后续按面积+宽高比评分淘汰该宽度）
+          let maxBottom = 0;
+          for (const q of packs) if (q.pxSet) maxBottom = Math.max(maxBottom, q.py + q.ph);
+          rx = 0; ry = maxBottom;
+        }
+        p.px = rx; p.py = ry; p.pxSet = true;
+        // 分裂所有相交空闲矩形并剔除被包含的空闲块
+        const nextFree = [];
+        for (const f of free) {
+          if (rx >= f.x + f.w - 1e-6 || rx + p.pw <= f.x + 1e-6 || ry >= f.y + f.h - 1e-6 || ry + p.ph <= f.y + 1e-6) { nextFree.push(f); continue; }
+          if (rx > f.x) nextFree.push({ x: f.x, y: f.y, w: rx - f.x, h: f.h });
+          if (rx + p.pw < f.x + f.w) nextFree.push({ x: rx + p.pw, y: f.y, w: f.x + f.w - (rx + p.pw), h: f.h });
+          if (ry > f.y) nextFree.push({ x: f.x, y: f.y, w: f.w, h: ry - f.y });
+          if (ry + p.ph < f.y + f.h) nextFree.push({ x: f.x, y: ry + p.ph, w: f.w, h: f.y + f.h - (ry + p.ph) });
+        }
+        free.length = 0;
+        for (let i = 0; i < nextFree.length; i++) {
+          let contained = false;
+          for (let j = 0; j < nextFree.length; j++) {
+            if (i === j) continue;
+            const a = nextFree[i], b = nextFree[j];
+            if (a.x >= b.x - 1e-6 && a.y >= b.y - 1e-6 && a.x + a.w <= b.x + b.w + 1e-6 && a.y + a.h <= b.y + b.h + 1e-6) {
+              // 完全相等时只保留先出现者，避免互相判包含全删光
+              if (!(a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h && j < i)) { contained = true; break; }
+            }
+          }
+          if (!contained) free.push(nextFree[i]);
+        }
+      }
+      let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+      for (const p of packs) {
+        x1 = Math.min(x1, p.px); y1 = Math.min(y1, p.py);
+        x2 = Math.max(x2, p.px + p.b.w); y2 = Math.max(y2, p.py + p.b.h);
+      }
+      const w = Math.max(1, x2 - x1), h = Math.max(1, y2 - y1);
+      const aspectPenalty = Math.abs(Math.log((w / h) / targetAspect));
+      const score = Math.log(w * h) + 0.95 * aspectPenalty;
+      return { score, placed: packs.map((p) => ({ px: p.px, py: p.py })), x1, y1 };
+    };
+
+    const orderArea = packs.slice().sort((a, b) => b.pw * b.ph - a.pw * a.ph);
+    const orderDim = packs.slice().sort((a, b) => Math.max(b.pw, b.ph) - Math.max(a.pw, a.ph));
+    let best = null;
+    for (const f of [0.78, 0.88, 0.98, 1.08, 1.2, 1.35, 1.55, 1.8]) {
+      const bw = baseW * f;
+      for (const ord of [orderArea, orderDim]) {
+        for (const p of packs) p.pxSet = false;
+        const res = runOne(bw, ord);
+        if (!best || res.score < best.score - 1e-6) best = res;
+      }
+    }
+    // 按最优放置结果把每个分量的紧凑包围盒左上角平移到目标位置，再整体居中到 (0,0)
+    let ox1 = Infinity, oy1 = Infinity, ox2 = -Infinity, oy2 = -Infinity;
+    const shifts = packs.map((p, idx) => {
+      const tx = best.placed[packs.indexOf(p)].px, ty = best.placed[packs.indexOf(p)].py;
+      ox1 = Math.min(ox1, tx); oy1 = Math.min(oy1, ty);
+      ox2 = Math.max(ox2, tx + p.b.w); oy2 = Math.max(oy2, ty + p.b.h);
+      return { dx: tx - p.b.x1, dy: ty - p.b.y1, nodes: p.b.nodes };
+    });
+    const cx = (ox1 + ox2) / 2, cyOff = (oy1 + oy2) / 2;
+    for (const s of shifts) {
+      for (const n of s.nodes) {
+        const pos = n.position();
+        n.position({ x: pos.x + s.dx - cx, y: pos.y + s.dy - cyOff });
+      }
+    }
+  }
+  /* 布局后交叉削减 + 紧凑化：只交换同组节点位置（事项↔事项、实体↔实体，不破坏左右/语义分区）或向邻居重心候选重定位；
+     每次移动都要求不重叠，并以精确线段相交计数评判交叉数是否下降（交叉数持平时取关联边总长更短者，让簇更紧凑）。 */
+  function reduceCrossings(opts, scopeNodes, scopeEdges) {
+    opts = opts || {};
+    const budgetMs = opts.budgetMs || 180, maxSweeps = opts.maxSweeps || 12;
+    const nodes = scopeNodes || cy.nodes().toArray(), n = nodes.length;
+    if (n < 3) return;
+    const edges = scopeEdges || cy.edges().toArray(), E = edges.length;
+    if (!E) return;
+    const px = new Float64Array(n), py = new Float64Array(n), hw = new Float64Array(n), hh = new Float64Array(n);
+    const idxById = new Map();
+    nodes.forEach((el, i) => {
+      const p = el.position();
+      px[i] = p.x; py[i] = p.y;
+      hw[i] = (el.data('w') || 80) / 2; hh[i] = (el.data('h') || 32) / 2;
+      idxById.set(el.id(), i);
+    });
+    const es = new Int32Array(E), et = new Int32Array(E), adjE = Array.from({ length: n }, () => []);
+    let m = 0;
+    edges.forEach((e) => {
+      const a = idxById.get(e.data('source')), b = idxById.get(e.data('target'));
+      if (a === undefined || b === undefined || a === b) return;
+      es[m] = a; et[m] = b;
+      adjE[a].push(m); adjE[b].push(m);
+      m++;
+    });
+    const NE = m;
+    const pad = 10;
+    const fitsAt = (i, x, y, skip) => {
+      for (let k = 0; k < n; k++) {
+        if (k === i || k === skip) continue;
+        if (Math.abs(x - px[k]) < hw[i] + hw[k] + pad && Math.abs(y - py[k]) < hh[i] + hh[k] + pad) return false;
+      }
+      return true;
+    };
+    const segX = (ax, ay, bx, by, cx, cy2, dx, dy) => {
+      const d1 = (bx - ax) * (cy2 - ay) - (by - ay) * (cx - ax);
+      const d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+      if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) {
+        const d3 = (dx - cx) * (ay - cy2) - (dy - cy2) * (ax - cx);
+        const d4 = (dx - cx) * (by - cy2) - (dy - cy2) * (bx - cx);
+        return (d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0) ? 1 : 0;
+      }
+      return 0;
+    };
+    const stamp = new Int32Array(NE), incList = [];
+    let stampVal = 0;
+    // 计算一组受影响节点关联边（当前 px/py 下）的交叉数与总边长；只读不写
+    const measure = (ia, ib) => {
+      stampVal++;
+      incList.length = 0;
+      const addInc = (k) => {
+        for (const e of adjE[k]) if (stamp[e] !== stampVal) { stamp[e] = stampVal; incList.push(e); }
+      };
+      addInc(ia);
+      if (ib !== null && ib !== undefined && ib !== ia) addInc(ib);
+      let cross = 0, len2 = 0;
+      for (let u = 0; u < incList.length; u++) {
+        const e = incList[u];
+        const ax = px[es[e]], ay = py[es[e]], bx = px[et[e]], by = py[et[e]];
+        const lx = ax - bx, ly = ay - by;
+        len2 += Math.sqrt(lx * lx + ly * ly);
+        for (let v = u + 1; v < incList.length; v++) {
+          const f = incList[v];
+          if (es[e] === es[f] || es[e] === et[f] || et[e] === es[f] || et[e] === et[f]) continue;
+          cross += segX(ax, ay, bx, by, px[es[f]], py[es[f]], px[et[f]], py[et[f]]);
+        }
+      }
+      // 关联边与非关联边之间的交叉（非关联边只需扫一遍避免重复）
+      for (let u = 0; u < incList.length; u++) {
+        const e = incList[u];
+        const ax = px[es[e]], ay = py[es[e]], bx = px[et[e]], by = py[et[e]];
+        for (let f = 0; f < NE; f++) {
+          if (stamp[f] === stampVal) continue;
+          if (es[e] === es[f] || es[e] === et[f] || et[e] === es[f] || et[e] === et[f]) continue;
+          cross += segX(ax, ay, bx, by, px[es[f]], py[es[f]], px[et[f]], py[et[f]]);
+        }
+      }
+      return { cross, len: len2 };
+    };
+    const groups = [nodes.map((_, i) => i).filter((i) => nodes[i].hasClass('item')), nodes.map((_, i) => i).filter((i) => !nodes[i].hasClass('item'))];
+    // 连通分量标记：交换只允许在同一分量内部进行，避免把某簇的事项换到孤点区或别的簇里拉出长跨线
+    const compParent = new Int32Array(n);
+    for (let i = 0; i < n; i++) compParent[i] = i;
+    const cFind = (x) => { while (compParent[x] !== x) { compParent[x] = compParent[compParent[x]]; x = compParent[x]; } return x; };
+    for (let e = 0; e < NE; e++) { const ra = cFind(es[e]), rb = cFind(et[e]); if (ra !== rb) compParent[rb] = ra; }
+    const compOf = new Int32Array(n);
+    for (let i = 0; i < n; i++) compOf[i] = cFind(i);
+    const t0 = performance.now();
+    for (let sw = 0; sw < maxSweeps; sw++) {
+      let improved = false;
+      // 1) 同组位置交换
+      for (const grp of groups) {
+        const lenG = grp.length;
+        for (let a = 0; a < lenG; a++) {
+          if (performance.now() - t0 > budgetMs) break;
+          const i = grp[(a + sw * 7) % lenG];
+          for (let b = a + 1; b < lenG; b++) {
+            const j = grp[b];
+            if (j === i || compOf[i] !== compOf[j]) continue;
+            if (opts.sameColOnly && Math.abs(px[i] - px[j]) > 20) continue;
+            if (!fitsAt(i, px[j], py[j], j) || !fitsAt(j, px[i], py[i], i)) continue;
+            const before = measure(i, j);
+            const xi = px[i], yi = py[i];
+            px[i] = px[j]; py[i] = py[j]; px[j] = xi; py[j] = yi;
+            const after = measure(i, j);
+            if (after.cross < before.cross || (after.cross === before.cross && after.len < before.len * 0.95)) {
+              improved = true;
+            } else {
+              px[j] = px[i]; py[j] = py[i]; px[i] = xi; py[i] = yi;
+            }
+          }
+        }
+      }
+      // 2) 邻居重心候选重定位（解开交叉密集或拉得过长的节点；分层模式禁用以免事项越过左右分栏）
+      if (!opts.swapsOnly) for (let i = 0; i < n; i++) {
+        if (performance.now() - t0 > budgetMs) break;
+        if (!adjE[i].length) continue;
+        let mx = 0, my = 0;
+        for (const e of adjE[i]) { const nb = es[e] === i ? et[e] : es[e]; mx += px[nb]; my += py[nb]; }
+        mx /= adjE[i].length; my /= adjE[i].length;
+        const ox = px[i], oy = py[i];
+        const cands = [
+          [mx, my], [(ox + mx) / 2, (oy + my) / 2],
+          [mx - 56, my - 38], [mx + 56, my - 38], [mx - 56, my + 38], [mx + 56, my + 38],
+        ];
+        let bestPos = null, bestScore = null;
+        const before = measure(i, null);
+        for (const c of cands) {
+          if (Math.hypot(c[0] - ox, c[1] - oy) > 220) continue;
+          if (!fitsAt(i, c[0], c[1], -1)) continue;
+          px[i] = c[0]; py[i] = c[1];
+          const after = measure(i, null);
+          if (after.cross < before.cross || (after.cross === before.cross && after.len < before.len * 0.85)) {
+            const score = after.cross * 100000 + after.len;
+            if (!bestScore || score < bestScore) { bestScore = score; bestPos = [c[0], c[1]]; }
+          }
+        }
+        if (bestPos) { px[i] = bestPos[0]; py[i] = bestPos[1]; improved = true; }
+        else { px[i] = ox; py[i] = oy; }
+      }
+      if (!improved || performance.now() - t0 > budgetMs) break;
+    }
+    cy.batch(() => {
+      nodes.forEach((el, i) => {
+        if (Math.abs(el.position('x') - px[i]) > 1e-3 || Math.abs(el.position('y') - py[i]) > 1e-3) el.position({ x: px[i], y: py[i] });
+      });
+    });
+    separateOverlapsOn(nodes, 8);
+  }
+
+  let layoutSeq = 0;
+  let currentLayout = null;
+  let layoutReady = Promise.resolve();
+
+  /* 单连通分量内部排版：力导向用紧凑 fCoSE（更短理想边长、更小排斥/分离度、更强向心力，簇不再甩成大圆环），
+     分层用本分量内的左右两栏重心排序（不与其他分量混排，避免跨家族长线穿插）。 */
+  function layoutOneComponent(comp, mode, randomize, crossBudgetMs, targetAspect) {
+    const ns = comp.nodes;
+    if (!ns.length) return;
+    if (ns.length === 1 || !comp.edges.length) {
+      // 孤点/无边集合：紧凑网格排开即可，无需力导向或列排
+      const k = ns.length, cols = Math.ceil(Math.sqrt(k));
+      ns.forEach((n, i) => n.position({ x: (i % cols) * 100, y: Math.floor(i / cols) * 56 }));
+      separateOverlapsOn(ns, 8);
+      return;
+    }
+    if (mode === 'fcose') {
+      const ids = new Set(ns.map((n) => n.id()));
+      const subEdges = comp.edges.filter((e) => ids.has(e.source().id()) && ids.has(e.target().id()));
+      const sub = cy.collection(ns.concat(subEdges));
+      const fc = sub.layout({
+        name: 'fcose',
+        quality: 'proof',
+        randomize: !!randomize,
+        animate: false, fit: false,
+        nodeDimensionsIncludeLabels: true, avoidOverlap: true,
+        nodeSeparation: 30,
+        idealEdgeLength: (e) => (e.hasClass('hier') ? 52 : e.hasClass('co') ? 95 : 72),
+        edgeElasticity: (e) => (e.hasClass('hier') ? 0.45 : 0.32),
+        nodeRepulsion: 5200,
+        gravity: 0.32,
+        numIter: Math.max(600, Math.min(1800, ns.length * 45)),
+        tile: false, packComponents: false,
+      });
+      fc.run(); // animate:false 同步完成
+      separateOverlapsOn(ns, 9);
+      reduceCrossings({ budgetMs: crossBudgetMs, maxSweeps: 8 }, ns, subEdges);
+      return;
+    }
+    // 本分量内的两栏分层（左实体、右事项）
+    const left = [], right = [];
+    ns.forEach((n) => { if (n.hasClass('item')) right.push(n.id()); else left.push(n.id()); });
+    const adj = new Map();
+    const linkAdj = (a, b) => { if (!adj.has(a)) adj.set(a, new Set()); adj.get(a).add(b); };
+    comp.edges.forEach((e) => { linkAdj(e.source().id(), e.target().id()); linkAdj(e.target().id(), e.source().id()); });
+    const avgNeighborIdx = (id, orderMap, fallback) => {
+      const nb = adj.get(id);
+      if (!nb || !nb.size) return fallback;
+      let s = 0, c = 0;
+      nb.forEach((m) => { if (orderMap.has(m)) { s += orderMap.get(m); c++; } });
+      return c ? s / c : fallback;
+    };
+    const lOrder = new Map(left.map((id, i) => [id, i]));
+    const rOrder = new Map(right.map((id, i) => [id, i]));
+    for (let it = 0; it < 10; it++) {
+      left.sort((a, b) => avgNeighborIdx(a, rOrder, lOrder.get(a)) - avgNeighborIdx(b, rOrder, lOrder.get(b)));
+      left.forEach((id, i) => lOrder.set(id, i));
+      right.sort((a, b) => avgNeighborIdx(a, lOrder, rOrder.get(a)) - avgNeighborIdx(b, lOrder, rOrder.get(b)));
+      right.forEach((id, i) => rOrder.set(id, i));
+    }
+    let maxH = 24;
+    ns.forEach((n) => { maxH = Math.max(maxH, n.data('h') || 30); });
+    const rowPitch = maxH + 10, colGap = 22, sideGap = 76;
+    const colMetrics = (ids, cols) => {
+      const nCols = Math.max(1, Math.min(cols, Math.max(1, ids.length)));
+      const mw = new Array(nCols).fill(0);
+      ids.forEach((id, k) => {
+        const el = cy.getElementById(id);
+        mw[k % nCols] = Math.max(mw[k % nCols], (el && el.length ? el.data('w') : 150) || 150);
+      });
+      const offsets = [];
+      let x = 0;
+      for (let c = 0; c < nCols; c++) { offsets.push(x); x += mw[c] + colGap; }
+      return { offsets, width: ids.length ? Math.max(0, x - colGap) : 0 };
+    };
+    let best = null;
+    for (let lc0 = 0; lc0 <= Math.min(4, left.length); lc0++) {
+      for (let rc0 = 1; rc0 <= Math.min(6, Math.max(1, right.length)); rc0++) {
+        if (!lc0 && left.length) continue;
+        if (lc0 > 1 && !left.length) continue;
+        const lRows0 = lc0 ? Math.ceil(left.length / lc0) : 0;
+        const rRows0 = Math.ceil(Math.max(1, right.length) / rc0);
+        const lm0 = colMetrics(left, lc0), rm0 = colMetrics(right, rc0);
+        const w0 = lm0.width + rm0.width + (left.length && right.length ? sideGap : 0) + 20;
+        const h0 = Math.max(lRows0, rRows0, 1) * rowPitch;
+        const score = Math.abs(Math.log((w0 / h0) / targetAspect)) + Math.log(w0 * h0) * 0.25;
+        if (!best || score < best.score) best = { lc: lc0, rc: rc0, score };
+      }
+    }
+    const lc = best ? best.lc : 1, rc = best ? best.rc : 1;
+    const lm = colMetrics(left, lc), rm = colMetrics(right, rc);
+    left.forEach((id, k) => cy.getElementById(id).position({ x: lm.offsets[k % lm.offsets.length], y: Math.floor(k / lc) * rowPitch }));
+    const rx0 = lm.width + (left.length && right.length ? sideGap : 0);
+    right.forEach((id, k) => cy.getElementById(id).position({ x: rx0 + rm.offsets[k % rm.offsets.length], y: Math.floor(k / rc) * rowPitch }));
+    separateOverlapsOn(ns, 7);
+    reduceCrossings({ budgetMs: crossBudgetMs, maxSweeps: 6, swapsOnly: true, sameColOnly: true }, ns, comp.edges);
+  }
+
+  function runLayout(opts) {
+    opts = opts || {};
+    layoutSeq++;
+    layoutReady = new Promise((resolve) => {
+      try {
+        if (cy.elements().length) {
+          const mode = layoutState.mode;
+          const comps = computeComponents();
+          const cw = cy.width() || 1100, ch = cy.height() || 650;
+          const targetAspect = Math.min(2.1, Math.max(0.8, cw / Math.max(1, ch)));
+          // 排序后给大分量更多减交叉时间预算；按节点数比例分配总预算 ~220ms
+          comps.sort((a, b) => b.nodes.length - a.nodes.length);
+          const totalN = Math.max(1, cy.nodes().length);
+          let usedMs = 0;
+          const tStart = performance.now();
+          comps.forEach((comp, idx) => {
+            const share = (comp.nodes.length / totalN) * 220;
+            const budget = Math.max(6, Math.min(70, share, 260 - usedMs));
+            layoutOneComponent(comp, mode, opts.randomize !== undefined ? opts.randomize : true, budget, Math.min(2.0, Math.max(0.75, targetAspect)));
+            usedMs = performance.now() - tStart;
+          });
+          // 分量级二维紧凑装箱：孤点与小分量填进大分量周围空隙
+          const boxes = comps.map((comp) => {
+            const b = tightBoxOf(comp.nodes);
+            return { x1: b.x1, y1: b.y1, w: b.w, h: b.h, nodes: comp.nodes };
+          });
+          packComponentBoxes(boxes, targetAspect, 30);
+        }
+      } catch (err) {
+        console.error('layout error', err);
+      } finally {
+        currentLayout = null;
+        updateStats();
+        if (opts.fit !== false) fitGraph();
+        applyQueryStyles();
+        resolve();
+      }
+    });
+  }
+
+  function syncClassesFromPop() {
+    cy.nodes().removeClass('sel');
+    if (selectedId) {
+      const el = cy.getElementById(selectedId);
+      if (el && el.length) el.addClass('sel');
+    }
+  }
+
+  function closePop(clearSel) {
+    popEl.classList.add('hidden');
+    popEl.innerHTML = '';
+    popNodeId = null;
+    if (clearSel) {
+      selectedId = null;
+      syncClassesFromPop();
+    }
+  }
+
+  /* 把出处浮层放在目标节点旁边：依次候选右/左/下/上，选与节点重叠最少且不贴边者 */
+  function positionPop(id) {
+    if (destroyed || popEl.classList.contains('hidden')) return;
+    const el = cy.getElementById(id);
+    if (!el || !el.length) return;
+    const W = cy.width(), H = cy.height();
+    if (!W || !H) return;
+    const p = el.position(), pan = cy.pan(), z = cy.zoom();
+    const nx = p.x * z + pan.x, ny = p.y * z + pan.y;
+    const rbb = el.renderedBoundingBox();
+    const hw = rbb.w / 2, hh = rbb.h / 2;
+    const pw = popEl.offsetWidth || 300, ph = popEl.offsetHeight || 220;
+    const m = 10, gap = 14;
+    const minL = m, maxL = Math.max(m, W - pw - m), minT = m, maxT = Math.max(m, H - ph - m);
+    const cand = [
+      { left: nx + hw + gap, top: ny - ph / 2 },
+      { left: nx - hw - gap - pw, top: ny - ph / 2 },
+      { left: nx - pw / 2, top: ny + hh + gap },
+      { left: nx - pw / 2, top: ny - hh - gap - ph },
+    ];
+    let best = null;
+    cand.forEach((c, idx) => {
+      const left = Math.min(maxL, Math.max(minL, c.left));
+      const top = Math.min(maxT, Math.max(minT, c.top));
+      const ox = Math.max(0, Math.min(left + pw, nx + hw) - Math.max(left, nx - hw));
+      const oy = Math.max(0, Math.min(top + ph, ny + hh) - Math.max(top, ny - hh));
+      const off = Math.abs(c.left - left) + Math.abs(c.top - top);
+      const score = ox * oy + off * 0.5 + idx * 0.01;
+      if (!best || score < best.score) best = { left, top, score };
+    });
+    popEl.style.left = Math.round(best.left) + 'px';
+    popEl.style.top = Math.round(best.top) + 'px';
+  }
+
+  function openEntityPop(n) {
+    popNodeId = n.id;
+    popEl.__sources = n.sources || [];
+    popEl.innerHTML = `
+      <button class="eg-pop-close" title="关闭" aria-label="关闭">✕</button>
+      <div class="eg-pop-title">${esc(n.label)}</div>
+      <div class="eg-pop-sub">${n.nodeType === 'mention' ? '@人名 实体' : n.nodeType === 'pr' ? 'PR 引用实体' : '链接引用实体'}</div>
+      ${n.url ? `<div class="eg-pop-url" title="${esc(n.url)}">${esc(n.url)}</div>` : ''}
+      <div class="eg-pop-meta"><span>出现 <b>${n.count || 0}</b> 处</span>${n.lastAt ? `<span>最近 ${esc(fmtTs(n.lastAt))}</span>` : ''}</div>
+      ${n.url ? `<div class="eg-pop-acts">
+        <button class="ec-btn" data-egp="open">打开</button>
+        <button class="ec-btn" data-egp="copy">复制链接</button>
+      </div>` : ''}
+      <div class="eg-pop-sec">关联出处（点击直达事项详情）</div>
+      <div class="es-list eg-pop-list">${(n.sources || []).map((s, i) => entitySourceHtml(s, i, true)).join('') || '<div class="eg-pop-empty">暂无出处</div>'}</div>`;
+    popEl.classList.remove('hidden');
+    popEl.querySelector('.eg-pop-close').onclick = () => closePop(true);
+    const openBtn = popEl.querySelector('[data-egp="open"]');
+    if (openBtn) openBtn.onclick = async () => {
+      if (!/^https?:\/\//i.test(n.url || '')) { toast('仅允许打开 http/https 链接'); return; }
+      try {
+        const res = await window.api.openExternal(n.url);
+        if (res && res.ok === false) toast(res.error || '打开链接失败');
+      } catch (err) { toast('打开链接失败'); }
+    };
+    const copyBtn = popEl.querySelector('[data-egp="copy"]');
+    if (copyBtn) copyBtn.onclick = async () => {
+      try { await navigator.clipboard.writeText(n.url); toast('已复制链接'); }
+      catch (err) { toast('复制失败，请手动复制'); }
+    };
+    popEl.querySelectorAll('.es-row').forEach((row) => {
+      const openSrc = () => {
+        const s = popEl.__sources && popEl.__sources[Number(row.dataset.esIdx)];
+        if (s) openNodeDetailById(s.nodeId);
+      };
+      row.onclick = openSrc;
+      row.onkeydown = (ev) => { if (ev.key === 'Enter' && ev.target === row) { ev.preventDefault(); openSrc(); } };
+    });
+    positionPop(popNodeId);
+  }
+
+  function applyQueryStyles() {
+    const q = (state.q || '').trim().toLowerCase();
+    const match = new Map();
+    cy.nodes().forEach((n) => {
+      const okQ = !q || (n.data('label') + ' ' + n.data('sub') + ' ' + n.data('path')).toLowerCase().includes(q);
+      match.set(n.id(), okQ);
+      n.toggleClass('dim', !okQ);
+    });
+    cy.edges().forEach((e) => {
+      const eDim = !!q && !match.get(e.data('source')) && !match.get(e.data('target'));
+      e.toggleClass('dim-edge', eDim);
+    });
+  }
+
+  function rebuildEls(warm) {
+    const prevPos = new Map();
+    cy.nodes().forEach((n) => prevPos.set(n.id(), { x: n.position('x'), y: n.position('y') }));
+    closePop(false);
+    cy.elements().remove();
+    cy.add(computeElements());
+    if (cy.nodes().unselectify) cy.nodes().unselectify();
+    // 新增节点放在相邻旧节点附近，配合 randomize:false 保持空间记忆、不从 (0,0) 飞入
+    cy.nodes().forEach((n) => {
+      if (prevPos.has(n.id())) n.position(prevPos.get(n.id()));
+      else {
+        const nb = n.neighborhood('node').toArray().find((m) => prevPos.has(m.id()));
+        const baseP = nb ? prevPos.get(nb.id()) : { x: 0, y: 0 };
+        const seed = n.id().charCodeAt(n.id().length - 1) % 7 - 3;
+        n.position({ x: baseP.x + 40 * seed, y: baseP.y + 55 });
+      }
+    });
+    syncClassesFromPop();
+    runLayout({ randomize: warm ? false : true });
+  }
+
+  function updateStats() {
+    const items = cy.nodes('.item').length;
+    const refsN = cy.nodes('.pr, .link').length;
+    const menN = cy.nodes('.mention').length;
+    statsEl.textContent = items + ' 事项 · ' + refsN + ' 引用 · ' + menN + ' 人名 · ' + cy.edges().length + ' 连线';
+    emptyEl.classList.toggle('hidden', items + refsN + menN > 0);
+    if (!items + refsN + menN) {
+      emptyEl.textContent = !checkedIds.size
+        ? '当前未勾选任何展示事项 — 在右侧「任务列表」中打勾即可展示'
+        : (state.orphan
+          ? '当前树上还没有事项'
+          : '暂无可见关系节点 — 勾选事项若不含 #链接 或 @人名 时会单独作为事项节点展示');
+    }
+  }
+
+  /* Cytoscape 原生交互事件：悬停描边、拖拽与点击天然分离（拖拽结束后不再误触 tap） */
+  cy.on('mouseover', 'node', (evt) => {
+    const n = evt.target;
+    n.addClass('hovered');
+    const d = n.data();
+    tipEl.textContent = d.label + (d.path ? ' ｜ 路径：' + d.path : '') + (n.hasClass('arch') ? '（已归档）' : '') + (d.sub ? ' ｜ ' + d.sub : '');
+    tipEl.classList.remove('hidden');
+  });
+  cy.on('mouseout', 'node', (evt) => {
+    evt.target.removeClass('hovered');
+    tipEl.classList.add('hidden');
+  });
+  cy.on('dragstart drag', 'node', () => { lastDragTs = Date.now(); followNodeId = null; });
+  cy.on('dragfree free', 'node', () => { lastDragTs = Date.now(); tipEl.classList.add('hidden'); });
+  cy.on('tap', 'node', (evt) => {
+    if (Date.now() - lastDragTs < 150) return;
+    const n = baseById.get(evt.target.id());
+    if (!n) return;
+    tipEl.classList.add('hidden');
+    if (n.nodeType === 'item') {
+      closePop(false);
+      selectedId = n.id;
+      syncClassesFromPop();
+      followNodeId = n.id;
+      autoFitUntil = 0;
+      openNodeDetailById(n.nodeId); // 应用内直达真实详情面板（含已归档事项）
+      centerNodeInView(n.id);
+      // 抽屉 0.2s 展开动画结束后兜底居中一次（ResizeObserver 每帧也会保持居中）
+      setTimeout(() => { if (!destroyed && followNodeId === n.id) centerNodeInView(n.id); }, 240);
+    } else {
+      followNodeId = null;
+      selectedId = n.id;
+      syncClassesFromPop();
+      openEntityPop(n); // 在实体节点旁边弹出出处浮层
+    }
+  });
+  cy.on('tap', (evt) => {
+    if (evt.target === cy) { followNodeId = null; closePop(true); }
+  });
+  // 用户手动平移/缩放后取消单节点跟随；出处浮层与缩放平移/节点拖动实时保持锚定
+  cy.on('pan zoom', (evt) => {
+    if (evt.originalEvent) followNodeId = null;
+    if (popNodeId && !popEl.classList.contains('hidden')) positionPop(popNodeId);
+  });
+  cy.on('position', 'node', (evt) => {
+    if (popNodeId && evt.target.id() === popNodeId && !popEl.classList.contains('hidden')) positionPop(popNodeId);
+  });
+
+  /* 右侧任务列表：上方任务分类胶囊 + 可勾选清单 */
+  /* 分类胶囊与侧边栏「今日」「进行中」「已归档」视图的任务列表口径一致：
+     复用主视图 todayShow / 未归档树 / 归档根的遍历规则（不随临时搜索、标签筛选变化），并返回视图内的展示顺序 */
+  const pkViewTaskIds = (viewId) => {
+    const out = [];
+    try {
+      if (viewId === 'archived') {
+        const archRoots = [];
+        (function walk(list) { for (const n of list) { if (n.archived) archRoots.push(n); else walk(n.children); } })(App.state.roots);
+        const visit = (n) => { out.push(n.id); for (const c of n.children) if (!c.archived) visit(c); };
+        archRoots.forEach(visit);
+      } else if (viewId === 'today') {
+        const visit = (n) => { out.push(n.id); for (const c of n.children) if (!c.archived && todayShow(c)) visit(c); };
+        for (const r of App.state.roots) if (!r.archived && todayShow(r)) visit(r);
+      } else { // active（进行中视图）：全部未归档主项 + 未归档子项（含 todo/waiting/done/dropped，非仅 status==='doing'）
+        const visit = (n) => { out.push(n.id); for (const c of n.children) if (!c.archived) visit(c); };
+        for (const r of App.state.roots) if (!r.archived) visit(r);
+      }
+    } catch (e) { /* 忽略异常，保证面板不卡死 */ }
+    return out;
+  };
+  const PK_CATS = [
+    { id: 'all', label: '全部', viewId: null },
+    { id: 'today', label: '今日', viewId: 'today' },
+    { id: 'active', label: '进行中', viewId: 'active' },
+    { id: 'archived', label: '已归档', viewId: 'archived' },
+  ];
+  const curPkCat = () => {
+    const alias = { doing: 'active', arch: 'archived' };
+    const pid = PK_CATS.some((c) => c.id === pickerCat) ? pickerCat : (alias[pickerCat] || 'all');
+    pickerCat = pid; // 兼容旧版持久化的 todo / waiting / done 等状态分类 id
+    App._egPickerCat = pickerCat;
+    return PK_CATS.find((c) => c.id === pid) || PK_CATS[0];
+  };
+
+  /* 任务标签快捷选中：取真实任务上的标签字符串数组（含归档任务，兜底 base 节点 tags） */
+  const itemTags = (n) => {
+    const t = getTask(n.nodeId);
+    const tags = t && Array.isArray(t.tags) ? t.tags : (Array.isArray(n.tags) ? n.tags : []);
+    return [...new Set(tags.filter((x) => typeof x === 'string' && x.length))];
+  };
+  const pkTagEntries = () => {
+    const map = new Map();
+    for (const n of allItems()) {
+      for (const tag of itemTags(n)) {
+        if (!map.has(tag)) map.set(tag, []);
+        map.get(tag).push(n.id);
+      }
+    }
+    return [...map.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], 'zh'));
+  };
+  let lastPkTagSig = null, lastPkTagFilterDom = null;
+  const buildByParent = (items) => {
+    const byParent = new Map();
+    for (const n of items) {
+      const p = n.parentItemId || '';
+      if (!byParent.has(p)) byParent.set(p, []);
+      byParent.get(p).push(n.id);
+    }
+    return byParent;
+  };
+  // 一组事项连同其全部子孙的闭包集合（行勾选级联、标签子树共用）
+  const subtreeClosureSet = (seedIds, byParent) => {
+    const out = new Set(), stack = Array.from(seedIds);
+    while (stack.length) {
+      const id = stack.pop();
+      if (out.has(id)) continue;
+      out.add(id);
+      for (const cid of (byParent.get(id) || [])) stack.push(cid);
+    }
+    return out;
+  };
+  const tagScopeIds = (tag, items, byParent) => {
+    const directIds = items.filter((n) => itemTags(n).includes(tag)).map((n) => n.id);
+    return { directCount: directIds.length, idSet: subtreeClosureSet(directIds, byParent) };
+  };
+  // 分类列表基础集（全部 = 全部候选；其余 = 对应视图实际显示的任务，按视图顺序）
+  const pkCatBaseItems = (cat, items) => {
+    if (cat.id === 'all') return items.slice();
+    const byTaskId = new Map(items.map((n) => [n.nodeId, n]));
+    const seen = new Set(), out = [];
+    for (const tid of pkViewTaskIds(cat.viewId)) {
+      const it = byTaskId.get(tid);
+      if (it && !seen.has(it.id)) { out.push(it); seen.add(it.id); }
+    }
+    return out;
+  };
+  // 统一计算「分类 ∩ 标签」筛选结果，供清单渲染、标签计数、全选共用，保证三者严格一致
+  const pkFilterState = () => {
+    const items = allItems();
+    const byParent = buildByParent(items);
+    const byId = new Map(items.map((n) => [n.id, n]));
+    const cat = curPkCat();
+    const base = pkCatBaseItems(cat, items);
+    const tagEntries = pkTagEntries();
+    if (pickerTag && !tagEntries.some((e) => e[0] === pickerTag)) pickerTag = null; // 标签消失时清掉失效筛选
+    const tagScope = pickerTag ? tagScopeIds(pickerTag, items, byParent).idSet : null;
+    const list = tagScope ? base.filter((n) => tagScope.has(n.id)) : base;
+    return { items, byParent, byId, cat, base, list, tagEntries };
+  };
+
+  function updatePickerMeta() {
+    const st = pkFilterState();
+    const { items, byParent, cat, base, list, tagEntries } = st;
+    pkCountEl.textContent = '已选 ' + checkedIds.size + '/' + items.length;
+    pkCatsEl.querySelectorAll('[data-eg-pk-cat]').forEach((b) => {
+      const c = PK_CATS.find((x) => x.id === b.dataset.egPkCat);
+      if (!c) return;
+      b.classList.toggle('on', c.id === cat.id);
+      const cnt = b.querySelector('i');
+      if (cnt) {
+        const idSet = c.viewId ? new Set(pkViewTaskIds(c.viewId)) : null;
+        cnt.textContent = idSet ? items.filter((n) => idSet.has(n.nodeId)).length : items.length;
+      }
+    });
+    // 标签胶囊条：筛选态（filter-on + ✕）与勾选态（on/part）分离表达——Linear / Material 惯例
+    const sig = tagEntries.map((e) => e[0]).join('\n');
+    if (sig !== lastPkTagSig || pickerTag !== lastPkTagFilterDom) {
+      lastPkTagSig = sig;
+      lastPkTagFilterDom = pickerTag;
+      pkTagsEl.classList.toggle('hidden', !tagEntries.length);
+      pkTagsEl.innerHTML = tagEntries.length
+        ? '<span class="eg-pk-tags-label">🏷 标签</span>' + tagEntries.map(([tag]) => {
+            const active = tag === pickerTag;
+            return '<button class="atag" data-eg-pk-tag="' + esc(tag) + '">' + esc(tag) + ' <i></i>'
+              + (active ? '<span class="eg-pk-tag-x" title="仅取消标签筛选（保留已勾选事项）">✕</span>' : '') + '</button>';
+          }).join('')
+        : '';
+    }
+    pkTagsEl.querySelectorAll('[data-eg-pk-tag]').forEach((b) => {
+      const tag = b.dataset.egPkTag;
+      const scope = tagScopeIds(tag, items, byParent).idSet;
+      // 每个标签胶囊显示其在「当前分类」下的交集集合的勾选情况
+      const ids = base.filter((n) => scope.has(n.id)).map((n) => n.id);
+      const sel = ids.filter((id) => checkedIds.has(id)).length;
+      const allOn = ids.length > 0 && sel === ids.length;
+      const isFilter = tag === pickerTag;
+      b.classList.toggle('filter-on', isFilter);
+      b.classList.toggle('on', allOn);
+      b.classList.toggle('part', !allOn && sel > 0);
+      const cnt = b.querySelector('i');
+      if (cnt) cnt.textContent = sel + '/' + ids.length;
+      b.title = '「' + cat.label + '」∩ 标签「' + tag + '」（含子项）：已选 ' + sel + '/' + ids.length + ' 项。'
+        + (allOn ? (isFilter ? '点击取消勾选并退出标签筛选' : '点击取消勾选该交集') : ('点击勾选该交集' + (isFilter ? '' : '并仅显示交集'))) + (isFilter ? '；点 ✕ 仅取消筛选' : '');
+    });
+    const bulkAll = rootEl.querySelector('[data-eg-pk-bulk="all"]');
+    if (bulkAll) bulkAll.title = '勾选当前列表 ' + list.length + ' 项及其各自子孙';
+    const pickerBtn = rootEl.querySelector('[data-eg-act="picker"]');
+    pickerBtn.classList.toggle('on', pickerOpen);
+    pickerBtn.classList.toggle('filtered', checkedIds.size < items.length);
+    pickerBtn.innerHTML = '☑ 任务列表' + (checkedIds.size < items.length ? ' <span class="eg-pk-badge">' + checkedIds.size + '</span>' : '');
+  }
+
+  function renderPickerRows() {
+    const st = pkFilterState();
+    const { byId, cat, list } = st;
+    const isAll = cat.id === 'all' && !pickerTag; // 仅未叠加标签的「全部」画完整树分支，过滤列表统一用 ↳ + 归属路径
+    const depthOf = (n) => {
+      let d = 0, cur = n, guard = 0;
+      while (cur && cur.parentItemId && guard++ < 12) { d++; cur = byId.get(cur.parentItemId); }
+      return d;
+    };
+    const lastFlag = new Map(), rootKidCount = new Map();
+    if (isAll) {
+      const groups = new Map();
+      for (const n of list) {
+        const p = n.parentItemId || '';
+        if (!groups.has(p)) groups.set(p, []);
+        groups.get(p).push(n.id);
+      }
+      for (const arr of groups.values()) lastFlag.set(arr[arr.length - 1], true);
+      for (const n of list) if (n.parentItemId) rootKidCount.set(n.parentItemId, (rootKidCount.get(n.parentItemId) || 0) + 1);
+    }
+    pkListEl.innerHTML = list.length ? list.map((n) => {
+      const checked = checkedIds.has(n.id);
+      const stLabel = n.archived ? '归档' : n.status === 'doing' ? '进行中' : n.status === 'waiting' ? '等待' : n.status === 'done' ? '完成' : n.status === 'dropped' ? '放弃' : '';
+      // 列表名省略 #URL 裸链接 token（悬停 title 可见完整原文），避免长链接把行撑成三四行
+      const cleanLabel = String(n.label || '').split(/\s+/).filter((tk) => tk && !/^#?https?:\/\//i.test(tk)).join(' ') || n.label;
+      const depth = depthOf(n);
+      const lvCls = depth === 0 ? ' lv0' : depth === 1 ? ' lv1' : ' lv2';
+      const padLeft = 7 + (depth ? Math.min(depth, 5) * 15 : 0);
+      const branch = depth
+        ? '<span class="eg-pk-branch" aria-hidden="true">' + (isAll ? (lastFlag.get(n.id) ? '└' : '├') : '↳') + '</span>'
+        : '';
+      const kidBadge = isAll && depth === 0 && rootKidCount.get(n.id)
+        ? '<span class="eg-pk-kids" title="含 ' + rootKidCount.get(n.id) + ' 个子事项">' + rootKidCount.get(n.id) + ' 子项</span>' : '';
+      const pathClean = n.path ? n.path.replace(/#[a-z][a-z0-9+.-]*:\/\/\S+/gi, ' ').replace(/[ \t]{2,}/g, ' ').replace(/\s*›\s*›\s*/g, ' › ').trim() : '';
+      const tTags = itemTags(n);
+      const tagHtml = tTags.length
+        ? '<span class="eg-pk-row-tags">' + tTags.slice(0, 3).map((t) => '<i>' + esc(t) + '</i>').join('') + (tTags.length > 3 ? '<i>+' + (tTags.length - 3) + '</i>' : '') + '</span>'
+        : '';
+      return '<label class="eg-pk-row' + lvCls + (n.archived ? ' arch' : '') + (checked ? ' on' : '') + '" style="padding-left:' + padLeft + 'px">' +
+        '<input type="checkbox" data-eg-pk-item="' + esc(n.id) + '"' + (checked ? ' checked' : '') + '>' +
+        branch +
+        '<span class="eg-pk-text"><span class="eg-pk-name" title="' + esc(n.label) + '">' + esc(cleanLabel) + '</span>' +
+        tagHtml +
+        (!isAll && pathClean ? '<span class="eg-pk-path" title="' + esc(n.path) + '">归属：' + esc(pathClean) + '</span>' : '') + '</span>' +
+        kidBadge +
+        (stLabel ? '<span class="eg-pk-st">' + stLabel + '</span>' : '') +
+        '</label>';
+    }).join('') : '<div class="eg-pk-empty">' + (pickerTag ? '当前「' + esc(cat.label) + '」与标签「' + esc(pickerTag) + '」无交集事项' : '该分类下暂无事项') + '</div>';
+  }
+
+  function renderPicker() {
+    pickerEl.classList.toggle('hidden', !pickerOpen);
+    App._egTaskListOpen = pickerOpen;
+    pkCatsEl.innerHTML = PK_CATS.map((c) =>
+      '<button class="atag" data-eg-pk-cat="' + c.id + '">' + c.label + ' <i>0</i></button>'
+    ).join('');
+    updatePickerMeta();
+    if (pickerOpen) renderPickerRows();
+  }
+
+  /* 勾选变化：保留其余节点当前位置不打乱布局，新勾入节点放在邻居旁，短暂停顿后平滑收拢到可视区 */
+  let selFitTimer = null;
+  function applySelectionChange() {
+    const prevPos = new Map();
+    cy.nodes().forEach((n) => prevPos.set(n.id(), { x: n.position('x'), y: n.position('y') }));
+    cy.elements().remove();
+    cy.add(computeElements());
+    if (cy.nodes().unselectify) cy.nodes().unselectify();
+    cy.nodes().forEach((n) => {
+      if (prevPos.has(n.id())) { n.position(prevPos.get(n.id())); return; }
+      const nb = n.neighborhood('node').toArray().find((m) => prevPos.has(m.id()));
+      const baseP = nb ? prevPos.get(nb.id()) : { x: 0, y: 0 };
+      const seed = (n.id().charCodeAt(n.id().length - 1) % 7) - 3;
+      n.position({ x: baseP.x + 45 * seed, y: baseP.y + (seed >= 0 ? 62 : -62) });
+    });
+    syncClassesFromPop();
+    applyQueryStyles();
+    updateStats();
+    if (popNodeId) {
+      if (cy.getElementById(popNodeId).length) positionPop(popNodeId);
+      else closePop(false);
+    }
+    followNodeId = null;
+    clearTimeout(selFitTimer);
+    selFitTimer = setTimeout(() => { if (!destroyed) fitGraph(); }, 150);
+  }
+
+  function refreshData(newRefs, newMentions) {
+    if (destroyed) return;
+    const prevKnown = new Set(allItems().map((n) => n.id));
+    const prevRelatedFam = new Set();
+    for (const [rid, list] of buildFamilies()) if (famHasRel(list)) prevRelatedFam.add(rid);
+    const next = Core.buildEntityGraph(App.state.roots, App.state.eventLog, newRefs, newMentions);
+    baseNodes = next.nodes; baseEdges = next.edges;
+    baseById = new Map(baseNodes.map((n) => [n.id, n]));
+    const valid = new Set(allItems().map((n) => n.id));
+    for (const id of Array.from(checkedIds)) if (!valid.has(id)) checkedIds.delete(id);
+    // 新建或新变为有关联的根事项家族，按整棵树默认带入（用户已手动勾掉的既有关联家族不重新强塞）
+    for (const [rid, list] of buildFamilies()) {
+      if (famHasRel(list) && (!prevKnown.has(rid) || !prevRelatedFam.has(rid))) {
+        for (const n of list) checkedIds.add(n.id);
+      }
+    }
+    persistChecked();
+    syncOrphanState();
+    renderPicker();
+    applySelectionChange();
+  }
+
+  function syncChips() {
+    rootEl.querySelectorAll('[data-eg-layer]').forEach((b) => b.classList.toggle('on', !!state[b.dataset.egLayer]));
+    rootEl.querySelectorAll('[data-eg-layout]').forEach((b) => b.classList.toggle('on', b.dataset.egLayout === layoutState.mode));
+    updatePickerMeta();
+  }
+  rootEl.querySelectorAll('[data-eg-layer]').forEach((b) => {
+    b.onclick = () => {
+      const k = b.dataset.egLayer;
+      if (k === 'orphan') {
+        const nextOn = !state.orphan;
+        for (const list of buildFamilies().values()) {
+          if (famHasRel(list)) continue;
+          list.forEach((n) => { if (nextOn) checkedIds.add(n.id); else checkedIds.delete(n.id); });
+        }
+        persistChecked();
+        syncOrphanState();
+        renderPicker();
+      } else {
+        state[k] = !state[k];
+        App._egLayers[k] = state[k];
+      }
+      b.classList.toggle('on', !!state[k]);
+      rebuildEls(true); // 图层开关保留已有节点位置记忆
+    };
+  });
+
+  const togglePicker = (open) => {
+    pickerOpen = typeof open === 'boolean' ? open : !pickerOpen;
+    renderPicker();
+    cy.resize();
+    if (followNodeId) centerNodeInView(followNodeId);
+    else fitGraph();
+  };
+  pickerEl.querySelector('.eg-pk-close').onclick = () => togglePicker(false);
+  rootEl.querySelectorAll('[data-eg-pk-bulk]').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.dataset.egPkBulk === 'all') {
+        // 全选作用于当前「分类 ∩ 标签」列表（并连带各项子孙），与筛选结果一致
+        const st = pkFilterState();
+        if (!st.list.length) { toast('当前筛选列表为空，未勾选事项'); return; }
+        const sub = subtreeClosureSet(st.list.map((n) => n.id), st.byParent);
+        sub.forEach((id) => checkedIds.add(id));
+        toast('已勾选当前列表及其子孙共 ' + sub.size + ' 项');
+      } else {
+        checkedIds.clear();
+      }
+      persistChecked();
+      syncOrphanState();
+      renderPicker();
+      applySelectionChange();
+    };
+  });
+  pkCatsEl.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-eg-pk-cat]');
+    if (!b) return;
+    pickerCat = b.dataset.egPkCat;
+    App._egPickerCat = pickerCat;
+    // 切换分类保留已生效的标签筛选 → 新分类与标签自动取交集；标签计数同步按新分类计算
+    updatePickerMeta();
+    renderPickerRows();
+  });
+  pkTagsEl.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-eg-pk-tag]');
+    if (!b) return;
+    const tag = b.dataset.egPkTag;
+    // 点右侧 ✕：仅取消标签筛选（列表回到当前分类全量），保留画布已勾选事项（Linear / Material 筛选胶囊惯例）
+    if (ev.target.closest('.eg-pk-tag-x')) {
+      pickerTag = null;
+      updatePickerMeta();
+      renderPickerRows();
+      toast('已取消标签筛选，已勾选的事项保持不变');
+      return;
+    }
+    const st = pkFilterState();
+    const tagInfo = tagScopeIds(tag, st.items, st.byParent);
+    const ids = st.base.filter((n) => tagInfo.idSet.has(n.id)).map((n) => n.id); // 当前分类 ∩ 标签作用域
+    const allOn = ids.length > 0 && ids.every((id) => checkedIds.has(id));
+    if (allOn) {
+      // 全选态再点：取消这批交集勾选并退出标签筛选
+      ids.forEach((id) => checkedIds.delete(id));
+      pickerTag = null;
+      persistChecked();
+      syncOrphanState();
+      renderPicker();
+      applySelectionChange();
+      toast('已取消标签「' + tag + '」在「' + st.cat.label + '」下的 ' + ids.length + ' 项勾选');
+    } else {
+      // 勾选当前分类与该标签的交集（含标签事项的子孙），同时把标签设为列表筛选条件
+      pickerTag = tag;
+      ids.forEach((id) => checkedIds.add(id));
+      persistChecked();
+      syncOrphanState();
+      renderPicker();
+      applySelectionChange();
+      toast(ids.length
+        ? '已按交集勾选「' + st.cat.label + '」∩ 标签「' + tag + '」共 ' + ids.length + ' 项（含子项）'
+        : '当前分类与标签「' + tag + '」无交集事项，点标签右侧 ✕ 可取消筛选');
+    }
+  });
+  pkListEl.addEventListener('change', (ev) => {
+    const cb = ev.target.closest('input[data-eg-pk-item]');
+    if (!cb) return;
+    const id = cb.dataset.egPkItem;
+    // 勾选/取消某项时，其所有子孙一并勾选/取消（整棵子树闭包）
+    const byParent = buildByParent(allItems());
+    const sub = subtreeClosureSet([id], byParent);
+    if (cb.checked) sub.forEach((x) => checkedIds.add(x));
+    else sub.forEach((x) => checkedIds.delete(x));
+    // 原位更新当前列表里受影响的行，保留滚动位置
+    pkListEl.querySelectorAll('input[data-eg-pk-item]').forEach((inp) => {
+      if (!sub.has(inp.dataset.egPkItem)) return;
+      inp.checked = cb.checked;
+      const row = inp.closest('.eg-pk-row');
+      if (row) row.classList.toggle('on', cb.checked);
+    });
+    persistChecked();
+    syncOrphanState();
+    updatePickerMeta();
+    applySelectionChange();
+    if (sub.size > 1) toast('已' + (cb.checked ? '勾选' : '取消勾选') + '该项及其子孙共 ' + sub.size + ' 项');
+  });
+  rootEl.querySelectorAll('[data-eg-layout]').forEach((b) => {
+    b.onclick = () => {
+      const m = b.dataset.egLayout === 'layered' ? 'layered' : 'fcose';
+      if (m === layoutState.mode) return;
+      layoutState.mode = m;
+      App._egLayout = m;
+      followNodeId = null;
+      closePop(false);
+      syncChips();
+      runLayout({ randomize: m === 'fcose' });
+    };
+  });
+  rootEl.querySelector('[data-eg-act="picker"]').onclick = () => togglePicker();
+  rootEl.querySelector('[data-eg-act="fit"]').onclick = () => { followNodeId = null; fitGraph(); };
+  rootEl.querySelector('[data-eg-act="relayout"]').onclick = () => {
+    closePop(false);
+    runLayout({ randomize: true });
+  };
+
+  // 详情抽屉开合或右侧任务列表开合都会改变画布宽度（不触发 window resize）：逐帧同步尺寸并保持居中/自适应
+  const ro = new ResizeObserver(() => {
+    if (destroyed || !cy) return;
+    cy.resize();
+    if (followNodeId) centerNodeInView(followNodeId);
+    else if (Date.now() < autoFitUntil) fitGraph();
+    if (popNodeId && !popEl.classList.contains('hidden')) positionPop(popNodeId);
+  });
+  ro.observe(canvasHolder);
+  // 详情面板收起（无论是 ✕ 按钮还是代码调用 Detail.close()）→ 自动适应恢复后的完整视图
+  const detailEl = document.getElementById('detail');
+  let detailWasOpen = !!(detailEl && detailEl.classList.contains('open'));
+  const detailMo = new MutationObserver(() => {
+    if (destroyed || !detailEl) return;
+    const open = detailEl.classList.contains('open');
+    if (open === detailWasOpen) return;
+    detailWasOpen = open;
+    if (open) {
+      autoFitUntil = Date.now() + 240;
+    } else {
+      followNodeId = null;
+      autoFitUntil = Date.now() + 260;
+      fitGraph();
+      setTimeout(() => { if (!destroyed && !detailEl.classList.contains('open')) fitGraph(); }, 230);
+    }
+  });
+  if (detailEl) detailMo.observe(detailEl, { attributes: true, attributeFilter: ['class'] });
+  // 主题切换时把新主题变量混色后重新应用到 Cytoscape 画布
+  let themeTimer = null;
+  const mo = new MutationObserver(() => {
+    clearTimeout(themeTimer);
+    themeTimer = setTimeout(() => {
+      if (destroyed || !rootEl.isConnected) return;
+      cy.style(buildStyle());
+      applyQueryStyles();
+    }, 40);
+  });
+  mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+
+  renderPicker();
+  autoFitUntil = Date.now() + 300;
+  rebuildEls(false);
+  syncChips();
+
+  const ctl = {
+    _cy: cy,
+    setQuery(q) { state.q = q || ''; applyQueryStyles(); },
+    refreshData(refs2, mentions2) { refreshData(refs2, mentions2); },
+    whenIdle() { return layoutReady; },
+    destroy() {
+      destroyed = true;
+      layoutSeq++;
+      if (currentLayout) { try { currentLayout.stop(); } catch (e) {} currentLayout = null; }
+      clearTimeout(themeTimer);
+      clearTimeout(selFitTimer);
+      try { ro.disconnect(); } catch (e) {}
+      try { mo.disconnect(); } catch (e) {}
+      try { detailMo.disconnect(); } catch (e) {}
+      try { if (cy) cy.destroy(); } catch (e) {}
+    },
+  };
+  App._egActiveCtl = ctl;
+  return ctl;
 }
 
 /* 从磁盘重读全部总结（summaries\*.md）：外部删除/编辑文件后，回到应用即生效 */
@@ -1454,6 +3071,8 @@ const DG_COLS = ['新建 / 属性', '备注 / 节点产物', '完成 / 状态变
 
 function renderDigest() {
   const box = document.getElementById('task-list');
+  destroyEntityGraph();
+  box.classList.remove('tl-graph');
   const today = todayStr(), yesterday = shiftDay(today, -1);
   const all = digestUnits();
   const stats = Core.statsLine(Core.buildDayStats(App.state.eventLog, App.state.roots, App.digestDate)); // 语义统计行（R6，LLM 失败降级亦展示此行）

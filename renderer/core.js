@@ -551,6 +551,73 @@ const Core = (() => {
     }).sort((a, b) => b.lastAt - a.lastAt || b.count - a.count || a.token.localeCompare(b.token, 'zh'));
   }
 
+  /* 关系图谱数据（实体视图第三个 Tab）：纯读时派生，不落库。
+     节点分两类：事项节点（nodeType='item'，id='i:'+nodeId）与实体节点（nodeType='pr'|'link'|'mention'）；
+     边只有「事项 → 实体」二部引用/提及边（同一事项对同一实体多处提及合并成一条带 weight 的边，sources 保留原始出处供查看详情）。
+     可选传入已算好的 refs / mentions 索引避免重复扫描。 */
+  function buildEntityGraph(roots, eventLog, refs, mentions) {
+    const refIdx = refs || collectRefIndex(roots, eventLog);
+    const menIdx = mentions || collectMentionIndex(roots, eventLog);
+    const nodes = [];
+    const edges = [];
+    (function walk(list, inArch, pathArr, parentId) {
+      for (const n of list || []) {
+        const arch = inArch || !!n.archived;
+        const myPath = pathArr.concat(n.title || '');
+        nodes.push({
+          id: 'i:' + n.id, nodeType: 'item', nodeId: n.id, label: n.title || '(无标题)',
+          path: myPath.slice(0, -1).join(' › '), archived: arch,
+          status: n.status || 'todo', parentItemId: parentId ? 'i:' + parentId : null, hasRel: false,
+        });
+        walk(n.children || [], arch, myPath, n.id);
+      }
+    })(roots, false, [], null);
+
+    const addEntityEdges = (entId, sources, kind) => {
+      const agg = new Map(); // nodeId -> { weight, fields:Set }
+      for (const s of sources || []) {
+        if (!agg.has(s.nodeId)) agg.set(s.nodeId, { weight: 0, fields: new Set() });
+        const a = agg.get(s.nodeId);
+        a.weight++; a.fields.add(s.field);
+      }
+      for (const [nodeId, a] of agg) {
+        edges.push({ s: 'i:' + nodeId, t: entId, kind, weight: a.weight, fields: [...a.fields] });
+      }
+    };
+    for (const r of refIdx) {
+      nodes.push({
+        id: 'r:' + r.key, nodeType: r.kind === 'pr' ? 'pr' : 'link', label: r.label,
+        sub: r.url, url: r.url, count: r.count, lastAt: r.lastAt || 0,
+        sources: r.sources, hasRel: false,
+      });
+      addEntityEdges('r:' + r.key, r.sources, 'ref');
+    }
+    for (const m of menIdx) {
+      nodes.push({
+        id: 'm:' + m.token, nodeType: 'mention', label: m.label, token: m.token,
+        count: m.count, lastAt: m.lastAt || 0, sources: m.sources, hasRel: false,
+      });
+      addEntityEdges('m:' + m.token, m.sources, 'mention');
+    }
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    for (const e of edges) {
+      const s = nodeMap.get(e.s), t = nodeMap.get(e.t);
+      if (s && t) { s.hasRel = true; t.hasRel = true; }
+      else e.orphan = true; // 树上找不到对应事项（理论不发生，防御性标记）
+    }
+    const validEdges = edges.filter((e) => !e.orphan);
+    return {
+      nodes,
+      edges: validEdges,
+      stats: {
+        treeNodes: nodes.filter((n) => n.nodeType === 'item').length,
+        refCount: refIdx.length, prCount: refIdx.filter((r) => r.kind === 'pr').length,
+        mentionCount: menIdx.length, edgeCount: validEdges.length,
+        relatedItems: nodes.filter((n) => n.nodeType === 'item' && n.hasRel).length,
+      },
+    };
+  }
+
   /* ---------- 语义统计（R6）：各计数与事件对拍 ---------- */
   function buildDayStats(eventLog, roots, day) {
     const end = dayEndMs(day);
@@ -848,7 +915,7 @@ const Core = (() => {
     evCatOf, evLabel, migrateData, buildIndex, foldStatus, foldHistoryAttr, deriveStatus,
     dayUserEvents, buildDayStats, statsLine, buildSnapshot, fitSnapshotJson, digestUnits,
     parseRefs, parseMentions, collectNodeRefs, collectMentions, shortNamesForRefs, linkShortName, normalizeRefKey,
-    collectRefIndex, collectMentionIndex,
+    collectRefIndex, collectMentionIndex, buildEntityGraph,
   };
 })();
 
