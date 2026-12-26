@@ -745,9 +745,11 @@ const Core = (() => {
         consumed.add(e.id);
       }
     }
-    /* 已删除节点的历史信息（标题/父链）：供已删节点残留的事件（如子项备注）找到原节点标题并归入正确列 */
+    /* 已删除节点的历史信息（标题/父链）：供次日才删除的节点保留当日正常历史标题/归属；
+       当日末前已删除的节点（含被删子树根的后代）生前事件不进动态流，只保留 node.deleted 删除留痕 */
+    const dayEnd = dayEndMs(day);
     const histInfo = new Map(); // node_id -> { title, parent_id }
-    const deletedIds = new Set();
+    const deletedIds = new Set(); // 截至当日末已删除的根节点 ID（与 buildDayStats / buildSnapshot 同口径）
     for (const e of data.eventLog || []) {
       if (!e.node_id) continue;
       if (e.type === 'node.created' && !histInfo.has(e.node_id)) {
@@ -755,13 +757,27 @@ const Core = (() => {
       } else if (e.type === 'node.renamed' && histInfo.has(e.node_id) && e.payload.to) {
         histInfo.get(e.node_id).title = e.payload.to;
       } else if (e.type === 'node.deleted') {
-        deletedIds.add(e.node_id);
+        if (tsOf(e) <= dayEnd) deletedIds.add(e.node_id);
         const h = histInfo.get(e.node_id);
         if (h) {
           if (!h.parent_id) h.parent_id = e.parent_id || null;
           if (e.payload.title) h.title = e.payload.title;
         } else histInfo.set(e.node_id, { title: e.payload.title || '', parent_id: e.parent_id || null });
       }
+    }
+    function isDeletedByDayEnd(nodeId, parentId) { // 自身或任一历史祖先在当日末前被删除即视为已删
+      const seen = new Set();
+      let cur = nodeId || null, first = true;
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (deletedIds.has(cur)) return true;
+        const h = histInfo.get(cur);
+        let next = h && h.parent_id ? h.parent_id : null;
+        if (!next && first) next = parentId || null; // 缺 node.created 历史时回退事件自带 parent_id
+        first = false;
+        cur = next;
+      }
+      return false;
     }
     /* 沿历史父链向上找：优先找仍在树上的最近祖先（归该祖先列）；整棵主项已删则归最顶层被删主根的 ghost 列 */
     function locateGhost(parentId) {
@@ -785,6 +801,7 @@ const Core = (() => {
     const units = [];
     for (const e of evs) {
       if (consumed.has(e.id)) continue;
+      if (e.type !== 'node.deleted' && isDeletedByDayEnd(e.node_id, e.parent_id)) continue; // 已删事项只留一条删除记录，不带出全部生前历史
       const ent = idx.get(e.node_id);
       let nodeTitle, path, rootId, alive = true;
       if (e.type === 'node.deleted') {

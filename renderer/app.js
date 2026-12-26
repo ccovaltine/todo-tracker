@@ -919,10 +919,6 @@ function renderSidebar() {
   document.getElementById('count-today').textContent = todayN;
   document.getElementById('count-active').textContent = roots;
   document.getElementById('count-archived').textContent = App.state.roots.filter((r) => r.archived).length;
-  const refIdx = Core.collectRefIndex(App.state.roots, App.state.eventLog);
-  document.getElementById('count-entity').textContent = refIdx.length || '';
-  document.getElementById('count-entity').title = `引用实体 ${refIdx.length} 个`;
-  document.getElementById('count-digest').textContent = dayEvents(App.digestDate).length;
   document.getElementById('stats').innerHTML =
     `今日待办主项 <b>${todayN}</b> 项<br>逾期 <b>${overdue}</b> 项<br>进行中主项 <b>${roots}</b> · 分项 <b>${act.length - roots}</b>`;
 }
@@ -1430,6 +1426,9 @@ function digestRowHtml(u, lane) { // lane＝落位到哪一列，其余列此行
   } else if (u.planned) {
     body = `<div class="ev-title">新建：${esc(u.ev.payload.title)}${u.ev.payload.due_at ? `（截止 ${esc(u.ev.payload.due_at)}）` : ''}</div>`
       + `<div class="ev-planned" title="立项时一并规划的子项（计划，非完成）">立项分项：${u.planned.map(esc).join('、')}</div>`;
+  } else if (u.ev.type === 'node.deleted') {
+    const dc = u.ev.payload.descendant_count;
+    body = `<div class="ev-title">${u.ev.parent_id ? '删除分项' : '删除主项'}${dc ? `（含 ${dc} 个子分项）` : ''}</div>`;
   } else {
     const parentTitle = u.ev.parent_id && getTask(u.ev.parent_id) ? getTask(u.ev.parent_id).title : u.ev.payload.parent_title;
     body = `<div class="ev-title">${esc(Core.evLabel(u.ev, parentTitle))}</div>`;

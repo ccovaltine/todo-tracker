@@ -588,8 +588,8 @@ body { display: flex; flex-direction: column; }
 .ev.echo .ev-title { color: var(--text-3); font-style: italic; }
 .ev.echo .ev-dot { border-style: dashed; opacity: .75; }
 .ev-echo-mark { font-size: 10px; color: var(--text-3); }
-/* 已删除节点的历史动态（幽灵）：路径名弱化 */
-.ev.ghost .dg-task b { color: var(--text-3); }
+/* 已删除留痕 / 次日才删节点的历史动态：弱化标题与文案 */
+.ev.ghost .dg-task b, .ev.ghost .ev-title { color: var(--text-3); }
 .ev-file.dim, .ev-meta.dim { color: var(--text-3); }
 .ev-edit-bar { display: flex; gap: 6px; margin-top: 8px; }
 .ev-mini {
