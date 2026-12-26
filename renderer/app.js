@@ -22,6 +22,7 @@ const App = {
   tlFilter: { sub: true, status: true, file: true, attr: true, note: true },
   _cmpDraft: null,              // 时间轴输入框草稿 {id, text}
   _saveTimer: null,
+  _dataBlocked: false,          // 启动/重读数据门禁未通过时为 true：冻结一切渲染端落盘
 };
 
 /* ---------- 工具 ---------- */
@@ -75,7 +76,7 @@ const BK_ICONS = {
 };
 
 function closeBackupModal() {
-  if (App._bkBusy) return; // 备份/恢复进行中不允许误关
+  if (App._bkBusy || App._restoring) return; // 备份/恢复进行中、或恢复后写锁未解除前不允许误关（避免静默停留在写冻结态）
   const ov = document.getElementById('backup-ov');
   if (ov) ov.classList.remove('show');
 }
@@ -143,6 +144,10 @@ function renderBackupModal(st) {
     bodyHtml = `
       <div class="bk-banner warn">${BK_ICONS.warn}<div>恢复会将数据还原到所选备份的状态。开始前会<b>自动为当前数据创建一份「恢复前保险存档」</b>（下方带盾牌图标的条目），即使恢复错了也能随时还原回来。</div></div>
       ${App._bkErr ? `<div class="bk-banner err">${esc(App._bkErr)}</div>` : ''}
+      ${App._bkErrNeedReload ? `<div style="margin:10px 0 4px;padding:10px 12px;border:1px solid #d97706;border-radius:8px;background:rgba(217,119,6,.08)">
+        <div style="margin-bottom:8px;font-size:13px;line-height:1.6">自动保存与卸载保存已持续锁定（不会用当前内存覆盖磁盘）。磁盘数据真实状态需重新载入后才能确认。</div>
+        <button class="bk-btn primary" data-bk-act="reload-from-disk">放弃当前内存，重新加载磁盘数据</button>
+      </div>` : ''}
       ${busy ? '<div class="bk-banner info"><span class="bk-spin" style="border-color:rgba(127,127,127,.3);border-top-color:currentColor;margin-top:4px"></span><div>正在恢复数据并建立保险存档，完成后将自动重新载入界面…</div></div>' : ''}
       <div class="bk-list">
         ${list.length ? list.map((b) => `
@@ -156,7 +161,7 @@ function renderBackupModal(st) {
           </div>`).join('') : '<div class="bk-empty">暂无可恢复的备份</div>'}
       </div>`;
     footHint = `共 ${list.length} 份可用备份存档`;
-    footBtns = `<button class="bk-btn" data-bk-act="close" ${busy ? 'disabled' : ''}>关闭</button>`;
+    footBtns = `<button class="bk-btn" data-bk-act="close" ${busy || App._restoring ? 'disabled' : ''}>关闭</button>`;
   }
 
   box.innerHTML = `
@@ -166,7 +171,7 @@ function renderBackupModal(st) {
         <div class="bk-title">备份与恢复</div>
         <div class="bk-sub">完整独立的数据快照，安全守护事项、附件与总结</div>
       </div>
-      <button class="bk-close" data-bk-act="close" title="关闭" ${busy && tab === 'restore' ? 'disabled' : ''}>${BK_ICONS.close}</button>
+      <button class="bk-close" data-bk-act="close" title="关闭" ${(busy || App._restoring) && tab === 'restore' ? 'disabled' : ''}>${BK_ICONS.close}</button>
     </div>
     <div class="bk-overview">${infoRows}</div>
     <div class="bk-tabs">
@@ -181,15 +186,16 @@ function renderBackupModal(st) {
 }
 
 async function onBackupModalClick(e) {
-  const t = e.target.closest('[data-bk-act]');
+  const t = e.target.closest('[data-bk-act],[data-bkact]');
   if (!t) { if (e.target.id === 'backup-ov') closeBackupModal(); return; }
-  const act = t.dataset.bkAct;
+  const act = t.dataset.bkAct || t.dataset.bkact;
+  if (act === 'reload-from-disk') { location.reload(); return; } // _restoring 保持 true，beforeunload 不写旧内存
   if (act === 'close') { closeBackupModal(); return; }
   if (act === 'open-dir') { if (window.api.backupOpenFolder) window.api.backupOpenFolder(); return; }
   if (App._bkBusy) return;
   if (act === 'tab-backup' || act === 'tab-restore') {
     App._bkTab = act === 'tab-backup' ? 'backup' : 'restore';
-    App._bkErr = null;
+    App._bkErr = null; App._bkErrNeedReload = false;
     renderBackupModal();
     const st = await fetchBackupStatus();
     if (st && document.getElementById('backup-ov')?.classList.contains('show')) renderBackupModal(st);
@@ -205,7 +211,7 @@ async function onBackupModalClick(e) {
       { okText: overwrite ? '确认更新备份' : '开始备份' }
     );
     if (!yes) return;
-    App._bkBusy = true; App._bkErr = null; renderBackupModal();
+    App._bkBusy = true; App._bkErr = null; App._bkErrNeedReload = false; renderBackupModal();
     try {
       await saveNow(); // 先把防抖中的最新改动落盘
       const r = await window.api.backupNow();
@@ -226,7 +232,10 @@ async function onBackupModalClick(e) {
       { okText: '确认恢复', danger: true }
     );
     if (!yes) return;
-    App._bkTab = 'restore'; App._bkBusy = true; App._bkErr = null; renderBackupModal();
+    App._bkTab = 'restore'; App._bkBusy = true; App._bkErr = null; App._bkErrNeedReload = false; renderBackupModal();
+    // 恢复前先把防抖中的最新改动落盘，使主进程 pre-restore 保险存档包含最新状态；
+    // 若当前处于 _dataBlocked 写冻结，saveNow 会因 isWriteLocked() 安全跳过，不会写坏盘。
+    try { await saveNow(); } catch (_) {}
     // 关键：恢复期间冻结渲染进程的自动/卸载落盘，防止内存旧状态把刚恢复的 data.json 覆盖回去
     App._restoring = true;
     clearTimeout(App._saveTimer); App._saveTimer = null;
@@ -237,11 +246,21 @@ async function onBackupModalClick(e) {
         setTimeout(() => { location.reload(); }, 500);
         return; // 保持 App._restoring = true 直到 reload，阻止 beforeunload 保存旧内存
       }
-      App._restoring = false;
-      App._bkErr = '恢复失败：' + ((r && r.error) || '未知原因');
+      if (r && r.rolledBack === true) {
+        // 主进程确认线上磁盘已回滚/未改动：同样保持写锁直到 reload，从磁盘重读一致状态
+        App._bkBusy = false;
+        toast('恢复中断，已回滚到恢复前状态，正在重新载入…');
+        renderBackupModal();
+        setTimeout(() => { location.reload(); }, 500);
+        return;
+      }
+      // 回滚未完成（或返回结果异常）：线上可能是半恢复混合态，绝不解除写锁，交用户显式重读磁盘
+      App._bkErr = '恢复失败且自动回滚未完成：' + ((r && r.error) || '未知原因') + '。已保持写保护，不会自动保存覆盖磁盘。';
+      App._bkErrNeedReload = true;
     } catch (err) {
-      App._restoring = false;
-      App._bkErr = '恢复失败：' + (err.message || err);
+      // IPC 异常时无法确认主进程是否已执行 rename：按「未知结果」保守保持写冻结
+      App._bkErr = '恢复过程通信异常，恢复结果未知：' + ((err && err.message) || err) + '。已保持写保护，请重新加载磁盘数据确认。';
+      App._bkErrNeedReload = true;
     }
     App._bkBusy = false;
     renderBackupModal();
@@ -251,6 +270,7 @@ async function onBackupModalClick(e) {
 function openBackupModal() {
   App._bkTab = 'backup';
   App._bkErr = null;
+  App._bkErrNeedReload = false;
   App._bkBusy = false;
   App._bkStatus = null;
   renderBackupModal();
@@ -302,22 +322,23 @@ function onSaveFail(err) {
     toast('保存失败：无法写入 data.json（' + ((err && err.message) || String(err)) + '）。请及时备份或重启后重试');
   }
 }
+function isWriteLocked() { return !!(App._restoring || App._dataBlocked); }
 function saveNow() { // 立即落盘（物理删除附件文件等不可撤销动作后调用，避免先删文件后落盘的窗口期）
   clearTimeout(App._saveTimer);
   App._saveTimer = null;
   App._noteTextCache = null;
-  if (App._restoring) return Promise.resolve(false);
+  if (isWriteLocked()) return Promise.resolve(false);
   return Promise.resolve(window.api.saveData(App.state)).catch(onSaveFail);
 }
 function save() {
   App._noteTextCache = null;
-  if (App._restoring) return;
+  if (isWriteLocked()) return;
   clearTimeout(App._saveTimer);
-  App._saveTimer = setTimeout(() => { App._saveTimer = null; if (!App._restoring) window.api.saveData(App.state).catch(onSaveFail); }, 250);
+  App._saveTimer = setTimeout(() => { App._saveTimer = null; if (!isWriteLocked()) window.api.saveData(App.state).catch(onSaveFail); }, 250);
 }
 // 卸载/刷新前把还挂在防抖上的改动立刻落盘（尽力而为的兜底）
 window.addEventListener('beforeunload', () => {
-  if (App._restoring) return;
+  if (isWriteLocked()) return;
   if (App._saveTimer) { saveNow(); }
 });
 
@@ -429,13 +450,15 @@ function reconcileAutoStartParents() {
 
 function buildIndex() {
   App.index.clear();
-  (function walk(list, parent, level) {
-    for (const n of list) {
-      n.children = n.children || [];
+  (function walk(list, parent, level, anc) {
+    for (const n of (Array.isArray(list) ? list : [])) {
+      if (!n || typeof n !== 'object' || anc.has(n)) continue;
+      if (!Array.isArray(n.children)) n.children = [];
       App.index.set(n.id, { node: n, parent, level });
-      walk(n.children, n, level + 1);
+      const next = new Set(anc); next.add(n);
+      walk(n.children, n, level + 1, next);
     }
-  })(App.state.roots, null, 1);
+  })(App.state.roots, null, 1, new Set());
 }
 const getInfo = (id) => App.index.get(id);
 const getTask = (id) => { const e = App.index.get(id); return e ? e.node : null; };
@@ -471,8 +494,35 @@ function unfinishedDescendants(n) {
   return out;
 }
 
+/* 拖拽移动合法性统一判定：UI 提示与业务层 moveNode 共用同一口径。
+   领域不变量：archived === true 只属于顶层主项（parentId === null）；非顶层子项的归档表现由祖先派生。
+   因此允许「未归档子项（!n.archived）从归档树内移出到非归档父容器/顶层空白处」作为脱离归档的恢复通道，
+   但自身 archived=true 的节点、已归档视图、以及移入归档树均拒绝。 */
+function canMoveNode(dragId, targetId, mode) {
+  const dE = App.index.get(dragId), tE = App.index.get(targetId);
+  if (!dE || !tE || dragId === targetId) return { ok: false, reason: '无效的目标位置' };
+  if (isDescendant(dragId, targetId)) return { ok: false, reason: '不能移动到自身或自己的子项下' };
+  if (mode !== 'into' && mode !== 'before' && mode !== 'after') return { ok: false, reason: '无效的移动方式' };
+  const d = depthOf(dE.node);
+  if (mode === 'into') {
+    if (tE.level + d > 3) return { ok: false, reason: '超过 3 层限制，无法移入' };
+  } else if (tE.level + d - 1 > 3) {
+    return { ok: false, reason: '超过 3 层限制，无法移动到此位置' };
+  }
+  if (App.view === 'archived') return { ok: false, reason: '已归档视图不支持拖拽调整；如需恢复请点行尾「移出归档」' };
+  if (dE.node.archived) return { ok: false, reason: '已归档事项不支持拖拽改变归属；如需移动请先移出归档' };
+  const destParent = mode === 'into' ? tE.node : tE.parent;
+  if (destParent && isInArchivedTree(destParent)) return { ok: false, reason: '不能移入已归档的事项下' };
+  if (destParent && Core.isTerminal(destParent.status)) {
+    return { ok: false, reason: '已完成或已放弃的事项下不能放入未完成任务，可拖到其同级或先恢复该事项' };
+  }
+  return { ok: true, reason: '' };
+}
+
 /* 拖拽移动：mode = into | before | after */
 function moveNode(dragId, targetId, mode) {
+  const chk = canMoveNode(dragId, targetId, mode);
+  if (!chk.ok) return false;
   const dE = App.index.get(dragId), tE = App.index.get(targetId);
   if (!dE || !tE || dragId === targetId || isDescendant(dragId, targetId)) return false;
   const d = depthOf(dE.node);
@@ -569,8 +619,26 @@ function setArchive(id, arch) {
   const apply = () => {
     if (arch && unfinishedDescendants(t).length) { toast('分项状态已变化，请确认全部完成后再归档'); return; }
     const prevArch = !!t.archived;
+    if (!arch && t.parentId != null) {
+      // 在归档视图点嵌套子项的「移出归档」：提升为顶层主项，解除原归档树归属死锁
+      const node = detach(t.id) || t;
+      if (!App.state.roots.some((r) => r.id === t.id)) App.state.roots.push(node);
+      t.parentId = null;
+      buildIndex();
+    }
     t.archived = arch;
     t.archivedAt = arch ? Date.now() : null;
+    if (!arch) {
+      // 子树归档脏位规范化：清掉历史遗留的嵌套 archived=true（不发事件，避免污染时间线）
+      (function clearArch(list, anc) {
+        for (const c of (Array.isArray(list) ? list : [])) {
+          if (!c || typeof c !== 'object' || anc.has(c)) continue;
+          c.archived = false;
+          const next = new Set(anc); next.add(c);
+          clearArch(c.children, next);
+        }
+      })(t.children, new Set([t]));
+    }
     logEvent('archived.changed', t.id, null, { from: prevArch, to: arch, ...(arch && countDesc(t) ? { with_descendants: true } : {}) });
     save(); refresh(); Detail.render(t);
     toast(arch ? '已归档' : '已移出归档');
@@ -721,9 +789,9 @@ const viewTag = () => App.tagFilter[App.view] || null;
 
 /* 各视图下，节点 n 的可见子节点 */
 function visibleKids(n) {
-  return n.children.filter((c) => {
+  return (Array.isArray(n.children) ? n.children : []).filter((c) => {
+    if (App.view === 'archived') return true; // 异常嵌套的 archived=true 子项在归档视图也须可见，才能被「移出归档」
     if (c.archived) return false;
-    if (App.view === 'archived') return true;
     if (App.view === 'today') return todayShow(c) && (noFilter() || todaySearchMatch(c));
     return noFilter() || subtreeHasMatch(c);
   });
@@ -795,7 +863,7 @@ function rowHtml(n, level) {
 
   let html = `
   <div class="task p${n.priority} lvl${level} ${n.status === 'done' ? 'done' : ''} ${n.status === 'dropped' ? 'aborted' : ''} ${n.highlight ? 'hl' : ''} ${App.selectedId === n.id ? 'sel' : ''}"
-       data-id="${n.id}" draggable="true" style="--ind:${(level - 1) * 22}px">
+       data-id="${n.id}" draggable="${App.view !== 'archived'}" style="--ind:${(level - 1) * 22}px">
     ${kids.length ? `<button class="caret ${collapsed ? '' : 'open'}" data-act="fold" data-id="${n.id}">▸</button>` : '<span class="caret none"></span>'}
     <button class="tick ${n.status === 'done' ? 'ok' : ''} ${n.status === 'dropped' ? 'abort' : ''}" ${archLock ? 'disabled' : `data-act="tick" data-id="${n.id}"`} title="${tickTitle}">${n.status === 'done' ? '✓' : (n.status === 'dropped' ? '⊘' : '')}</button>
     <div class="t-main" data-act="open" data-id="${n.id}">
@@ -3104,7 +3172,7 @@ function renderDigest() {
   const llmPop = document.getElementById('llm-pop');
   if (llmPop && !llmPop.classList.contains('hidden')) positionLLMPop(llmPop, null); // 重绘后把弹层重新贴回最新的 ⚙ 按钮（按钮消失则收起）
   // 已结束的日期：首次查看且尚无总结 → 后台自动生成一次
-  if (all.length && App.digestDate < today && App.sums[App.digestDate] == null
+  if (!isWriteLocked() && all.length && App.digestDate < today && App.sums[App.digestDate] == null
       && !App._sumTried.has(App.digestDate)) {
     App._sumTried.add(App.digestDate);
     generateSummary(App.digestDate);
@@ -3497,16 +3565,17 @@ function bindDnd() {
     e.preventDefault();
     clearDropHint();
     App.dropTarget = null;
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
     if (!App.dragId) return;
     const row = e.target.closest('.task');
     if (!row || row.classList.contains('addchild-row') || row.dataset.id === App.dragId) return;
     const dE = App.index.get(App.dragId), tE = App.index.get(row.dataset.id);
     if (!dE || !tE || isDescendant(App.dragId, row.dataset.id)) return;
-    const d = depthOf(dE.node), h = row.offsetHeight;
+    const d = depthOf(dE.node), h = row.offsetHeight || 40;
     const rel = (e.clientY - row.getBoundingClientRect().top) / h;
     let mode = rel < 0.3 ? 'before' : rel > 0.7 ? 'after' : 'into';
     if (mode === 'into' && tE.level + d > 3) mode = rel < 0.5 ? 'before' : 'after';
-    if (mode !== 'into' && tE.level + d - 1 > 3) return; // 整棵子树放不下
+    if (!canMoveNode(App.dragId, row.dataset.id, mode).ok) return; // 不设置 App.dropTarget，落点标记不显示
     row.classList.add('drop-' + mode);
     App.dropTarget = { id: row.dataset.id, mode }; // 状态存这里，不依赖 DOM 属性
     e.dataTransfer.dropEffect = 'move';
@@ -3518,14 +3587,26 @@ function bindDnd() {
     clearDropHint();
     if (!App.dragId) return;
     if (target) {
-      const ok = moveNode(App.dragId, target.id, target.mode);
-      if (!ok) toast('无法移动到该位置（超过 3 层）');
+      const chk = canMoveNode(App.dragId, target.id, target.mode);
+      if (!chk.ok) toast(chk.reason || '无法移动到该位置');
+      else {
+        const ok = moveNode(App.dragId, target.id, target.mode);
+        if (!ok) toast('无法移动到该位置');
+      }
     } else if (!e.target.closest('.task')) { // 空白处 → 移至顶层末尾
-      const n = detach(App.dragId);
-      if (n) {
-        n.parentId = null;
-        App.state.roots.push(n);
-        buildIndex(); save(); refresh(); Detail.render(n);
+      const n = getTask(App.dragId);
+      if (App.view === 'archived') {
+        toast('已归档视图不支持拖拽调整；如需恢复请点行尾「移出归档」');
+      } else if (n && n.archived) {
+        toast('已归档事项不支持拖拽改变归属；如需移动请先移出归档');
+      } else {
+        // 未归档子项（含从归档树内拖出的未归档子项）允许移到顶层空白处脱离原父容器
+        const dn = detach(App.dragId);
+        if (dn) {
+          dn.parentId = null;
+          App.state.roots.push(dn);
+          buildIndex(); save(); refresh(); Detail.render(n);
+        }
       }
     }
     App.dragId = null;
@@ -3669,76 +3750,298 @@ function migrateV1(data) {
 
 /* 旧版备注字段迁移已并入 Core.migrateData（旧 note 事件/字段 → note.added，「更新备注」占位 → attr.echo） */
 
-window.addEventListener('load', async () => {
-  let data = await window.api.loadData();
-  if (!data || !Array.isArray(data.roots)) data = migrateV1(data || {}); // 极旧 v1 → v2 树形
-  if (data.v !== 3 || !Array.isArray(data.eventLog)) {
-    // M1 一次性迁移（§5，纯函数 + 幂等可重跑）：迁移前写一次性备份 data.json.pre-migrate.bak（已存在则跳过）
-    await window.api.backupPreMigrate().catch(() => {});
-    const { data: migrated, warnings } = Core.migrateData(data);
-    data = migrated;
-    if (warnings.length) console.warn('[迹序] 数据迁移警告：\n' + warnings.join('\n'));
-    App.state = data;
-    window.api.saveData(App.state); // 迁移结果立即落盘（不走防抖，避免启动即退出时丢失）
-  } else App.state = data;
+/* 全新启动与写冻结骨架共用的默认设置：pinGrayDef/pinOrderV2 已置 true，
+   使首次空启动与阻断骨架不会触发一次性设置标记的防抖写盘（不污染磁盘）。 */
+function defaultAppSettings() {
+  return { theme: 'light', themes: [], tlAsc: false, pinGrayDef: true, pinOrderV2: true };
+}
+function freshAppState() {
+  return { v: 3, roots: [], eventLog: [], settings: defaultAppSettings(), pinboard: [] };
+}
+
+/* 纯内存规范化（不写盘）：保证后续 buildIndex / refresh / 状态流对异常子结构不抛错、不死循环 */
+function normalizeLoadedStateInMemory() {
   if (!Array.isArray(App.state.eventLog)) App.state.eventLog = [];
   if (!Array.isArray(App.state.pinboard)) App.state.pinboard = [];
+  if (!Array.isArray(App.state.roots)) App.state.roots = [];
   for (const p of App.state.pinboard) {
-  p.color = Math.max(0, Math.min(5, p.color | 0)); // 便签纸色（5=默认灰）
-  if (p.type === 'image') { // 图片三档尺寸；旧版手动拖宽（p.w 像素）就近换算
-    if (p.w) { p.size = p.w < 100 ? 's' : p.w < 190 ? 'm' : 'l'; delete p.w; }
-    if (!p.size) p.size = 'l';
+    if (!p || typeof p !== 'object') continue;
+    p.color = Math.max(0, Math.min(5, p.color | 0)); // 便签纸色（5=默认灰）
+    if (p.type === 'image') { // 图片三档尺寸；旧版手动拖宽（p.w 像素）就近换算
+      if (p.w) { p.size = p.w < 100 ? 's' : p.w < 190 ? 'm' : 'l'; delete p.w; }
+      if (!p.size) p.size = 'l';
+    }
   }
-}
-  (function normTags(list) { for (const n of list) { if (!Array.isArray(n.tags)) n.tags = []; normTags(n.children || []); } })(App.state.roots);
+  (function normTags(list, anc) {
+    for (const n of (Array.isArray(list) ? list : [])) {
+      if (!n || typeof n !== 'object' || anc.has(n)) continue;
+      if (!Array.isArray(n.tags)) n.tags = [];
+      if (!Array.isArray(n.children)) n.children = [];
+      const next = new Set(anc); next.add(n);
+      normTags(n.children, next);
+    }
+  })(App.state.roots, new Set());
   // 幂等归一：v3 早期 makeNode 给初始 todo 落了 status_source='user'，但它们并非用户手动设为未开始
   //（从未有过 payload.to==='todo' 的 status.changed 事件）。只改内部来源标记、不改任何 status，使存量树可参与向上推进。
-  (function normTodoSource(list) {
-    for (const n of list) {
+  (function normTodoSource(list, anc) {
+    for (const n of (Array.isArray(list) ? list : [])) {
+      if (!n || typeof n !== 'object' || anc.has(n)) continue;
+      if (!Array.isArray(n.children)) n.children = [];
       if (n.status === 'todo' && n.status_source === 'user' &&
           !App.state.eventLog.some((e) => e.type === 'status.changed' && e.node_id === n.id && e.payload && e.payload.to === 'todo')) {
         n.status_source = 'auto';
       }
-      normTodoSource(n.children || []);
+      const next = new Set(anc); next.add(n);
+      normTodoSource(n.children, next);
     }
-  })(App.state.roots);
-  if (!App.state.settings || typeof App.state.settings !== 'object') App.state.settings = {};
+  })(App.state.roots, new Set());
+  if (!App.state.settings || typeof App.state.settings !== 'object' || Array.isArray(App.state.settings)) App.state.settings = {};
   if (!Array.isArray(App.state.settings.themes)) App.state.settings.themes = [];
+  buildIndex();
+}
+
+/* 落盘迁移/修复结果（绕过防抖，不走 saveNow 的写冻结拦截，但校验写失败结果） */
+async function writeMigratedStateNow() {
+  try {
+    const r = await window.api.saveData(App.state);
+    if (r === false) { onSaveFail(new Error('saveData returned false')); return false; }
+    return true;
+  } catch (e) { onSaveFail(e); return false; }
+}
+
+/* 启动数据门禁（可重入）：校验通过则设置 App.state 并返回 true；否则进入 enterDataBlocked 写冻结并返回 false。 */
+async function applyLoadedData(input) {
+  let data = input;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    enterDataBlocked({ code: 'SCHEMA_INVALID', message: '数据文件根节点不是有效对象' });
+    return false;
+  }
+  if (!Array.isArray(data.roots)) {
+    if (Array.isArray(data.tasks)) data = migrateV1(data); // 仅真 v1（带 tasks 数组）转 v2 树，绝不把异常 v3 重置为空树
+    else {
+      enterDataBlocked({ code: 'SCHEMA_INVALID', message: '数据文件缺少有效的 roots 数组，已拒绝按旧版格式重置为空树' });
+      return false;
+    }
+  }
+  if (data.v >= 3) {
+    if (Array.isArray(data.eventLog)) {
+      App.state = data; App._dataBlocked = false;
+      return true;
+    }
+    // H2 知情修复：v3 仅 eventLog 缺失/非数组。先唯一备份原始文件，再明确告知后果由用户选择。
+    const bk = await (window.api.backupPreMigrate ? window.api.backupPreMigrate({ unique: true }) : Promise.resolve(null)).catch(() => null);
+    if (!bk || !bk.ok) {
+      enterDataBlocked({ code: 'BACKUP_FAILED', message: '事件日志缺失且修复前备份失败，已阻止写入：' + ((bk && bk.error) || '未知原因') });
+      return false;
+    }
+    const ok = await uiConfirm(
+      '检测到数据文件的事件日志（eventLog）缺失或损坏。原始文件已完整备份至：\n' + bk.path +
+      '\n\n点下方右侧主按钮（保留节点状态继续）将继续并重建空时间线；点「取消」将保持写保护，稍后可从备份恢复。' +
+      '\n\n若选择继续：将保留全部事项的完成状态、归档状态与截止日期，但历史时间线将从空日志重新开始（附件历史引用事件也无法保留）。',
+      { okText: '保留节点状态继续' }
+    );
+    if (ok === true) {
+      try {
+        const res = Core.migrateData(data); // v3 契约：仅补 eventLog，不重算节点字段
+        const migrated = (res && res.data) || data;
+        if (!Array.isArray(migrated.eventLog)) migrated.eventLog = [];
+        App.state = migrated;
+      } catch (e) {
+        enterDataBlocked({ code: 'REPAIR_FAILED', message: '内存修复异常，未写盘。原始备份位于：' + bk.path + '（' + ((e && e.message) || e) + '）', corruptBackupPath: bk.path });
+        return false;
+      }
+      const saved = await writeMigratedStateNow();
+      if (!saved) {
+        enterDataBlocked({ code: 'SAVE_FAILED', message: '修复结果写入 data.json 失败，已阻止继续使用。原始数据备份位于：' + bk.path, corruptBackupPath: bk.path });
+        return false;
+      }
+      App._dataBlocked = false;
+      toast('已保留节点状态并重建时间线（原始数据已备份）');
+      return true;
+    }
+    enterDataBlocked({
+      code: 'EVENTLOG_MISSING_ABORTED',
+      message: '已保留原始数据文件未做修改，完整备份位于：' + bk.path + '。可从备份恢复或打开数据目录手动处理。',
+      corruptBackupPath: bk.path,
+    });
+    return false;
+  }
+  // v < 3（v2 roots 树或刚由 v1 转换的 v2）：迁移前必须成功写一次性备份 data.json.pre-migrate.bak
+  const bk = await (window.api.backupPreMigrate ? window.api.backupPreMigrate() : Promise.resolve(null)).catch(() => null);
+  if (!bk || bk.ok !== true) {
+    enterDataBlocked({ code: 'BACKUP_FAILED', message: '迁移前备份失败，已阻止自动迁移与写入：' + ((bk && bk.error) || '未知原因') });
+    return false;
+  }
+  try {
+    const { data: migrated, warnings } = Core.migrateData(data);
+    App.state = migrated;
+    if (warnings && warnings.length) console.warn('[迹序] 数据迁移警告：\n' + warnings.join('\n'));
+    if (!App.state || typeof App.state !== 'object') throw new Error('迁移未返回有效状态');
+    if (!Array.isArray(App.state.eventLog)) App.state.eventLog = [];
+  } catch (e) {
+    enterDataBlocked({ code: 'MIGRATE_FAILED', message: '数据迁移过程异常，未写盘（迁移前备份已生成）：' + ((e && e.message) || e) });
+    return false;
+  }
+  if (!(await writeMigratedStateNow())) {
+    enterDataBlocked({ code: 'SAVE_FAILED', message: '迁移结果写入磁盘失败，已阻止继续使用。迁移前备份（data.json.pre-migrate.bak）已生成，可从备份恢复或检查磁盘空间。' });
+    return false;
+  }
+  App._dataBlocked = false;
+  return true;
+}
+
+/* 从磁盘读取并过门禁；失败进入阻断遮罩。全程绝不因读取失败而写盘。 */
+async function loadDataFromDisk() {
+  let res;
+  try { res = await window.api.loadData(); }
+  catch (e) {
+    enterDataBlocked({ code: 'LOAD_EXCEPTION', message: '读取数据文件异常：' + ((e && e.message) || e) });
+    return false;
+  }
+  if (!res || !res.ok) {
+    enterDataBlocked((res && res.error) || { code: 'LOAD_FAILED', message: '读取数据文件失败' });
+    return false;
+  }
+  if (res.data === null) { // ENOENT：全新首次启动，不迁移、不备份、不立即落盘
+    App.state = freshAppState();
+    App._dataBlocked = false;
+    return true;
+  }
+  return applyLoadedData(res.data);
+}
+
+/* 启动阻断全屏遮罩：z-index 110 位于普通 UI 之上、#backup-ov(120) 与 #confirm-ov(150) 之下，
+   保证「从备份恢复」及确认弹窗可在遮罩之上正常点击交互。 */
+function removeDataBlockedOverlay() {
+  const ov = document.getElementById('data-blocked-ov');
+  if (ov) {
+    if (ov.remove) ov.remove(); else if (ov.parentNode) ov.parentNode.removeChild(ov);
+  }
+  const toastEl = document.getElementById('toast');
+  if (toastEl && toastEl.style) toastEl.style.zIndex = '';
+}
+function dataBlockedStatus(msg) {
+  const el = document.getElementById('data-blocked-status');
+  if (el) el.textContent = msg || '';
+}
+async function onDataBlockedClick(e) {
+  const btn = e.target.closest('[data-dbact]');
+  if (!btn || btn.disabled) return;
+  const act = btn.dataset.dbact;
+  if (act === 'retry') {
+    btn.disabled = true; btn.textContent = '正在读取…';
+    dataBlockedStatus('正在重新读取…');
+    try {
+      const ok = await loadDataFromDisk();
+      if (ok) {
+        await finishStartupAfterLoad(); // 用新 App.state 跑规范化、索引与 UI 恢复
+        removeDataBlockedOverlay();
+        return;
+      }
+      const err = App._dataBlockErr || {};
+      dataBlockedStatus('重读仍失败：' + (err.message || err.code || '未知错误'));
+    } catch (err) {
+      dataBlockedStatus('重读仍失败：' + ((err && err.message) || err));
+    } finally {
+      btn.disabled = false; btn.textContent = '重新读取磁盘数据';
+    }
+    return;
+  }
+  if (act === 'restore') { openBackupModal(); App._bkTab = 'restore'; renderBackupModal(); fetchBackupStatus().then((st) => { if (st && document.getElementById('backup-ov')?.classList.contains('show')) renderBackupModal(st); }).catch(() => {}); return; }
+  if (act === 'open-dir') {
+    btn.disabled = true;
+    try {
+      const r = await window.api.openDataDir().catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
+      if (!r || !r.ok) dataBlockedStatus('打开数据目录失败：' + ((r && r.error) || '未知原因'));
+      else dataBlockedStatus('已请求打开数据目录。');
+    } finally { btn.disabled = false; }
+  }
+}
+function enterDataBlocked(errObj) {
+  App._dataBlocked = true;
+  App._dataBlockErr = errObj || {};
+  clearTimeout(App._saveTimer); App._saveTimer = null;
+  // 安全空骨架仅供遮罩背后的 DOM 初始化不抛错；遮罩拦截一切业务交互且写锁阻止落盘
+  App.state = freshAppState();
+  buildIndex();
+  const code = App._dataBlockErr.code || 'LOAD_ERROR';
+  const msg = App._dataBlockErr.message || '未知错误';
+  const bkPath = App._dataBlockErr.corruptBackupPath;
+  let ov = document.getElementById('data-blocked-ov');
+  const fresh = !ov;
+  if (fresh) {
+    ov = document.createElement('div');
+    ov.id = 'data-blocked-ov';
+    document.body.appendChild(ov);
+    ov.addEventListener('click', onDataBlockedClick);
+  }
+  ov.style.cssText = 'position:fixed;inset:0;z-index:110;background:rgba(15,17,23,.62);display:flex;align-items:center;justify-content:center;padding:24px;';
+  ov.innerHTML = `
+    <div style="max-width:600px;width:100%;background:var(--panel,#fff);color:var(--text,#1f2329);border-radius:14px;padding:26px 28px;box-shadow:0 20px 60px rgba(0,0,0,.32);font-size:14px;line-height:1.65">
+      <div style="font-size:18px;font-weight:700;margin-bottom:12px">数据文件异常，已保护原文件不被覆盖</div>
+      <div style="padding:10px 12px;border-radius:8px;background:rgba(220,38,38,.08);margin-bottom:12px;word-break:break-word">
+        <div>错误码：<b>${esc(code)}</b></div>
+        <div>错误信息：${esc(msg)}</div>
+      </div>
+      ${bkPath ? `<div style="margin-bottom:12px;font-size:13px;word-break:break-all">原始现场备份路径：<b>${esc(bkPath)}</b><br><span style="opacity:.8">该备份保存了异常时的原始现场，可用于完整恢复历史数据。</span></div>` : ''}
+      <div style="margin-bottom:14px;font-size:13px;opacity:.85">当前已启用写保护，不会自动保存或覆盖磁盘上的数据文件。建议先尝试重新读取，或从备份恢复完整数据。</div>
+      <div id="data-blocked-status" style="min-height:22px;font-size:13px;margin-bottom:12px;color:#b45309"></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button type="button" data-dbact="retry" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(127,127,127,.35);background:var(--accent,#2563eb);color:#fff;cursor:pointer">重新读取磁盘数据</button>
+        <button type="button" data-dbact="restore" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(127,127,127,.35);background:transparent;color:inherit;cursor:pointer">从备份恢复</button>
+        <button type="button" data-dbact="open-dir" style="padding:8px 14px;border-radius:8px;border:1px solid rgba(127,127,127,.35);background:transparent;color:inherit;cursor:pointer">打开数据目录</button>
+      </div>
+    </div>`;
+  const toastEl = document.getElementById('toast');
+  if (toastEl && toastEl.style) toastEl.style.zIndex = '160'; // 保证遮罩下 toast 反馈仍可见
+}
+
+/* 正常加载成功（含首次启动、迁移/知情修复成功、遮罩重读成功）后的统一初始化收尾 */
+async function finishStartupAfterLoad() {
+  normalizeLoadedStateInMemory();
   if (!App.state.settings.pinGrayDef) { // 一次性：默认纸色由主题纸色改为灰，历史便签跟随
-    for (const p of App.state.pinboard) if (!p.color) p.color = 5;
+    for (const p of App.state.pinboard) if (p && !p.color) p.color = 5;
     App.state.settings.pinGrayDef = true; save();
   }
   if (!App.state.settings.pinOrderV2) { // 一次性：存储序改为显示序（新在前），配合拖拽自由排序
     App.state.pinboard.reverse();
     App.state.settings.pinOrderV2 = true; save();
   }
+  if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
+  if (!App.digestDate) App.digestDate = todayStr();
+  if (App._booted) {
+    buildIndex();
+    Theme.applyById(App.state.settings.theme);
+    if (typeof Detail !== 'undefined' && Detail.close) Detail.close();
+    refresh(); renderSidebar();
+    return;
+  }
   // 当日总结改为按日期存独立本地文件（summaries\YYYY-MM-DD.md）；顺带迁移 data.json 里的旧缓存
-  App.sums = (await window.api.summaryList().catch(() => null)) || {};
+  App.sums = (window.api.summaryList ? (await window.api.summaryList().catch(() => null)) : null) || {};
   const oldSums = App.state.digestSums;
   if (oldSums && typeof oldSums === 'object' && Object.keys(oldSums).length) {
     for (const [d, t] of Object.entries(oldSums)) {
-      if (t && App.sums[d] == null) { App.sums[d] = t; window.api.summaryWrite(d, t).catch(() => {}); }
+      if (t && App.sums[d] == null && window.api.summaryWrite) { App.sums[d] = t; window.api.summaryWrite(d, t).catch(() => {}); }
     }
     delete App.state.digestSums;
     save();
   }
   if (App.state.settings.llm) { delete App.state.settings.llm; save(); } // 旧版遗留的 LLM 配置已独立为 settings.json
-  if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
-  if (!App.digestDate) App.digestDate = todayStr();
   buildIndex();
-  if (reconcileAutoStartParents()) save(); // 补齐历史已完成/进行中子项对应的未开始父项（先于首次渲染）
+  if (!isWriteLocked() && reconcileAutoStartParents()) save(); // 补齐历史已完成/进行中子项对应的未开始父项（先于首次渲染）
   Theme.applyById(App.state.settings.theme); Theme.init();
   bindEvents(); bindDnd(); bindContextMenu(); bindDigest(); bindPinboard(); bindPaste(); bindBackupUI(); refresh();
+  App._booted = true;
   // 2026-12-24 事故整改：取消启动自动清扫。历史上此处自动删除曾在迁移改造中因保留名单缺陷
   // 误删全部附件文件；磁盘文件的删除此后只发生在用户显式动作（删便签/删产物/删子树）中。
 
   // 自动检测 CC-Switch / Claude Code 的模型配置（用户未手动配置时使用）
-  window.api.llmDetect().then((d) => {
+  if (window.api.llmDetect) window.api.llmDetect().then((d) => {
     App._ccLLM = d;
     if (App.view === 'digest') renderDigest();
   }).catch(() => {});
   // 回到应用窗口时以磁盘为准重读总结（覆盖在资源管理器里删除/编辑 md 的场景）
-  window.addEventListener('focus', () => { if (App.view === 'digest') syncSums(); });
+  window.addEventListener('focus', () => { if (!isWriteLocked() && App.view === 'digest') syncSums(); });
   // 跨天时自动为刚结束的一天生成总结（应用保持打开的场景）
   App._todayMark = todayStr();
   setInterval(() => {
@@ -3746,10 +4049,15 @@ window.addEventListener('load', async () => {
     if (t === App._todayMark) return;
     const yest = shiftDay(App._todayMark, -1);
     App._todayMark = t;
-    if (App.sums[yest] == null && dayEvents(yest).length) {
+    if (!isWriteLocked() && App.sums[yest] == null && dayEvents(yest).length) {
       App._sumTried.add(yest);
       generateSummary(yest);
     }
     refresh();
   }, 30000);
+}
+
+window.addEventListener('load', async () => {
+  const ok = await loadDataFromDisk();
+  if (ok) await finishStartupAfterLoad();
 });

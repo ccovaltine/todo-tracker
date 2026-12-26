@@ -23,6 +23,21 @@ const Core = (() => {
 
   const STATUSES = ['todo', 'doing', 'waiting', 'done', 'dropped'];
   const isTerminal = (s) => s === 'done' || s === 'dropped';
+  const asArray = (v) => Array.isArray(v) ? v : [];
+  const cloneJson = (v) => {
+    try { return JSON.parse(JSON.stringify(v)); }
+    catch (e) { // 内存循环引用兜底：保留图结构克隆，后续遍历由路径 Set 防环
+      const clone = (x, seen) => {
+        if (!x || typeof x !== 'object') return x;
+        if (seen.has(x)) return seen.get(x);
+        const o = Array.isArray(x) ? [] : {};
+        seen.set(x, o);
+        for (const k of Object.keys(x)) o[k] = clone(x[k], seen);
+        return o;
+      };
+      return clone(v, new Map());
+    }
+  };
 
   /* ---------- 时间工具（自包含，不依赖 app.js）---------- */
   const pad2 = (n) => String(n).padStart(2, '0');
@@ -104,8 +119,18 @@ const Core = (() => {
   function migrateData(input) {
     const warnings = [];
     if (!input || typeof input !== 'object') return { data: { v: 3, roots: [], eventLog: [], settings: {} }, warnings };
-    if (input.v >= 3 && Array.isArray(input.eventLog)) return { data: input, warnings }; // 已迁移，幂等
-    const data = JSON.parse(JSON.stringify(input)); // 深拷贝，纯函数不改动入参
+    if (input.v >= 3) {
+      // 若 eventLog 与 roots 均合法且为数组，保持原幂等语义直接返回 input（不拷贝、零开销）
+      if (Array.isArray(input.eventLog) && Array.isArray(input.roots)) return { data: input, warnings };
+      // eventLog 缺失/非数组时：深拷贝修复，绝不重算 v2 节点字段
+      const data = cloneJson(input);
+      if (!Array.isArray(data.eventLog)) {
+        data.eventLog = [];
+        warnings.push('eventLog 缺失或格式异常：已保留节点状态/归档/截止日期，历史事件需从备份恢复');
+      }
+      return { data, warnings };
+    }
+    const data = cloneJson(input); // 深拷贝，纯函数不改动入参
     const out = [];
     const mk = (ev, type, origin, payload, extra) => Object.assign(
       { id: ev.id || uid(), type, origin, occurred_at: isoFromMs(ev.ts), recorded_at: isoFromMs(ev.ts), node_id: null, parent_id: null, payload: payload || {} },
@@ -113,7 +138,14 @@ const Core = (() => {
 
     /* ---- 逐节点：字段迁移 + 事件映射 ---- */
     const nodesById = new Map();
-    (function walkReg(list) { for (const n of list || []) { nodesById.set(n.id, n); walkReg(n.children || []); } })(data.roots);
+    (function walkReg(list, ancestors) {
+      for (const n of asArray(list)) {
+        if (!n || typeof n !== 'object' || ancestors.has(n)) continue;
+        nodesById.set(n.id, n);
+        const next = new Set(ancestors); next.add(n);
+        walkReg(n.children, next);
+      }
+    })(data.roots, new Set());
 
     for (const node of nodesById.values()) {
       const oldEvents = Array.isArray(node.events) ? node.events.slice().sort((a, b) => a.ts - b.ts) : [];
@@ -231,9 +263,9 @@ const Core = (() => {
          同一毫秒可能有多对（createChild 同步连发两条），先按时间（±2ms）、耗尽后按标题，且每个子节点至多配对一次 */
       const usedChildren = new Set();
       for (const sp of subPairs) {
-        const kids = node.children || [];
+        const kids = asArray(node.children);
         const child = kids.find((c) => !usedChildren.has(c.id) && (() => {
-          const ce = (c.events || []).find((e2) => e2.type === 'created' && String(e2.text).startsWith('创建为'));
+          const ce = asArray(c.events).find((e2) => e2.type === 'created' && String(e2.text).startsWith('创建为'));
           return ce && Math.abs(ce.ts - sp.ts) <= 2;
         })()) || kids.find((c) => !usedChildren.has(c.id) && c.title === sp.title); // 兜底：按标题
         if (child) usedChildren.add(child.id);
@@ -292,13 +324,15 @@ const Core = (() => {
   /* 节点索引：id → { node, parent, level, pathTitles, rootId } */
   function buildIndex(roots) {
     const idx = new Map();
-    (function walk(list, parent, level, path, rootId) {
-      for (const n of list || []) {
+    (function walk(list, parent, level, path, rootId, ancestors) {
+      for (const n of asArray(list)) {
+        if (!n || typeof n !== 'object' || ancestors.has(n)) continue;
         const p = path.concat(n.title);
         idx.set(n.id, { node: n, parent, level, pathTitles: p, rootId: rootId || n.id });
-        walk(n.children || [], n, level + 1, p, rootId || n.id);
+        const next = new Set(ancestors); next.add(n);
+        walk(n.children, n, level + 1, p, rootId || n.id, next);
       }
-    })(roots, null, 1, [], null);
+    })(roots, null, 1, [], null, new Set());
     return idx;
   }
 
@@ -344,7 +378,7 @@ const Core = (() => {
   const evVisibleUser = (e) => e.origin === 'user' && !e.hidden; // 回声（system/auto）与手动隐藏默认不可见
 
   function dayUserEvents(eventLog, day) {
-    return eventLog.filter((e) => evVisibleUser(e) && dayOf(e.occurred_at) === day);
+    return asArray(eventLog).filter((e) => evVisibleUser(e) && dayOf(e.occurred_at) === day);
   }
 
   /* ---------- R4 引用 / 提及实体化（显式标记、读时派生、不落库、文本逐字不动）----------
@@ -468,15 +502,16 @@ const Core = (() => {
      不存储、不改数据；deleted 幽灵节点不在树中自然不出现。sources 逐段记录出处（标题 / 具体备注事件）。 */
   function liveEntitySegments(roots, eventLog) {
     const notesByNode = new Map();
-    for (const e of eventLog || []) {
+    for (const e of asArray(eventLog)) {
       if (!e || e.type !== 'note.added' || e.hidden) continue;
       if (!notesByNode.has(e.node_id)) notesByNode.set(e.node_id, []);
       notesByNode.get(e.node_id).push(e);
     }
     for (const list of notesByNode.values()) list.sort((a, b) => tsOf(a) - tsOf(b));
     const segs = [];
-    (function walk(list, inArch, path) {
-      for (const n of list || []) {
+    (function walk(list, inArch, path, ancestors) {
+      for (const n of asArray(list)) {
+        if (!n || typeof n !== 'object' || ancestors.has(n)) continue;
         const arch = inArch || !!n.archived;
         const pathTitles = path.concat(n.title);
         segs.push({ node: n, nodeArchived: arch, pathTitles, field: 'title', eventId: null, text: n.title || '', occurred_at: null, at: Number(n.updatedAt) || 0 });
@@ -486,9 +521,10 @@ const Core = (() => {
         for (const e of notesByNode.get(n.id) || []) {
           segs.push({ node: n, nodeArchived: arch, pathTitles, field: 'note', eventId: e.id, text: e.payload && e.payload.text || '', occurred_at: e.occurred_at || null, at: tsOf(e) });
         }
-        walk(n.children || [], arch, pathTitles);
+        const next = new Set(ancestors); next.add(n);
+        walk(n.children, arch, pathTitles, next);
       }
-    })(roots, false, []);
+    })(roots, false, [], new Set());
     return segs;
   }
 
@@ -561,8 +597,9 @@ const Core = (() => {
     const menIdx = mentions || collectMentionIndex(roots, eventLog);
     const nodes = [];
     const edges = [];
-    (function walk(list, inArch, pathArr, parentId) {
-      for (const n of list || []) {
+    (function walk(list, inArch, pathArr, parentId, ancestors) {
+      for (const n of asArray(list)) {
+        if (!n || typeof n !== 'object' || ancestors.has(n)) continue;
         if (n.status === 'dropped' || n.aborted) continue; // 已放弃卡片连同其子树不进图谱
         const arch = inArch || !!n.archived;
         const myPath = pathArr.concat(n.title || '');
@@ -571,9 +608,10 @@ const Core = (() => {
           path: myPath.slice(0, -1).join(' › '), archived: arch,
           status: n.status || 'todo', parentItemId: parentId ? 'i:' + parentId : null, hasRel: false,
         });
-        walk(n.children || [], arch, myPath, n.id);
+        const next = new Set(ancestors); next.add(n);
+        walk(n.children, arch, myPath, n.id, next);
       }
-    })(roots, false, [], null);
+    })(roots, false, [], null, new Set());
 
     const addEntityEdges = (entId, sources, kind) => {
       const agg = new Map(); // nodeId -> { weight, fields:Set }
@@ -703,9 +741,10 @@ const Core = (() => {
     const allPrPool = new Map();   // 全快照 PR 实体池（按归一化 URL 去重），用于跨仓同号短名消歧
 
     /* 递归构建快照节点；hasDay = 自身或后代当日有可见 user 事件 */
-    function buildNode(id) {
+    function buildNode(id, ancestors) {
       const ent = idx.get(id);
-      if (!ent) return null;
+      if (!ent || (ancestors && ancestors.has(id))) return null;
+      const nextAnc = new Set(ancestors || []); nextAnc.add(id);
       const n = ent.node;
       const own = (evsByNode.get(id) || []).filter((e) => e.type !== 'node.deleted');
       const folded = foldStatus(eventLog, n, end);
@@ -732,9 +771,9 @@ const Core = (() => {
       const planned = (plannedOf.get(id) || []).sort((a, b) => tsOf(a) - tsOf(b));
       if (planned.length) item.planned_subitems = planned.map((e) => e.payload.title);
       const kids = [];
-      for (const c of n.children || []) {
-        if (deletedIds.has(c.id) || plannedHidden.has(c.id)) continue;
-        const ci = buildNode(c.id);
+      for (const c of asArray(n.children)) {
+        if (!c || deletedIds.has(c.id) || plannedHidden.has(c.id)) continue;
+        const ci = buildNode(c.id, nextAnc);
         if (ci) kids.push(ci);
       }
       /* 快照树与节点树同构：主项 → subitems 两级为主，第三层在 subitems 内嵌 children */
@@ -742,13 +781,15 @@ const Core = (() => {
       return item;
     }
 
-    function subtreeHasDay(n) {
+    function subtreeHasDay(n, seen) {
+      if (!n || typeof n !== 'object' || (seen && seen.has(n))) return false;
+      const next = new Set(seen || []); next.add(n);
       if (!deletedIds.has(n.id) && (evsByNode.get(n.id) || []).some((e) => e.type !== 'node.deleted')) return true;
-      return (n.children || []).some(subtreeHasDay);
+      return asArray(n.children).some((c) => subtreeHasDay(c, next));
     }
 
     const items = [];
-    for (const r of data.roots || []) {
+    for (const r of asArray(data.roots)) {
       if (!subtreeHasDay(r)) continue;
       const it = buildNode(r.id);
       if (it) items.push(it);
@@ -783,7 +824,7 @@ const Core = (() => {
     const fits = () => promptOf(dump()).length <= maxChars;
     if (fits()) return dump();
     const allItems = [];
-    (function collect(list) { for (const it of list || []) { allItems.push(it); collect(it.subitems || it.children); } })(s.items);
+    (function collect(list) { for (const it of asArray(list)) { if (!it || typeof it !== 'object') continue; allItems.push(it); collect(it.subitems || it.children); } })(s.items);
     let guard = 50000;
     while (!fits() && guard-- > 0) {
       const over = promptOf(dump()).length - maxChars;

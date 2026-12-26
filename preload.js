@@ -3,8 +3,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('api', {
   loadData: () => ipcRenderer.invoke('data:load'),
   saveData: (data) => ipcRenderer.invoke('data:save', data),
-  // M1 迁移前一次性备份 data.json.pre-migrate.bak（已存在则跳过）
-  backupPreMigrate: () => ipcRenderer.invoke('data:backupPreMigrate'),
+  // M1 迁移前一次性备份 data.json.pre-migrate.bak（已存在则跳过）；{ unique:true } 生成唯一 repair 备份
+  backupPreMigrate: (opts) => ipcRenderer.invoke('data:backupPreMigrate', opts),
+  openDataDir: () => ipcRenderer.invoke('shell:openDataDir'),
   // 每月全量备份（data.json + attachments + summaries + settings，独立复制存于 userData/backups/YYYY-MM）
   backupStatus: () => ipcRenderer.invoke('backup:status'),
   backupNow: () => ipcRenderer.invoke('backup:now'),

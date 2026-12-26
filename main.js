@@ -42,7 +42,7 @@ function loadWinState() {
     if (fs.existsSync(marker) || fs.existsSync(newData) || !fs.existsSync(oldData)) return;
     fs.mkdirSync(newDir, { recursive: true });
     // 只拷用户数据（不含 Cache/GPUCache/Local Storage 等浏览器缓存文件）
-    for (const f of ['data.json', 'settings.json', 'window-state.json']) {
+    for (const f of ['settings.json', 'window-state.json']) {
       const s = path.join(oldDir, f);
       if (fs.existsSync(s)) fs.copyFileSync(s, path.join(newDir, f));
     }
@@ -50,16 +50,66 @@ function loadWinState() {
       const s = path.join(oldDir, sub), d = path.join(newDir, sub);
       if (fs.existsSync(s)) fs.cpSync(s, d, { recursive: true });
     }
-    fs.writeFileSync(marker, new Date().toISOString(), 'utf-8');
-  } catch (e) { /* 迁移失败则按全新数据启动 */ }
+    // 提交点：附件/设置全部就绪后才落位 data.json，避免半截目录被当作已迁移数据
+    const migrateTmp = newData + '.migrate-tmp';
+    fs.copyFileSync(oldData, migrateTmp);
+    fs.renameSync(migrateTmp, newData);
+    fs.writeFileSync(marker + '.tmp', new Date().toISOString(), 'utf-8');
+    fs.renameSync(marker + '.tmp', marker);
+  } catch (e) { console.error('[迹序] 旧数据目录迁移未完成：', e); }
 })();
 
 // ---- 数据持久化 ----
-function loadData() {
+function backupStampCompact(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+// 以 COPYFILE_EXCL 复制一份永不覆盖的唯一现场副本；重名时换随机 hex 重试
+function copyDataFileUnique(tag) {
+  const src = DATA_FILE();
+  let lastErr = null;
+  for (let i = 0; i < 10; i++) {
+    const dst = `${src}.${tag}-${backupStampCompact()}-${crypto.randomBytes(2).toString('hex')}.bak`;
+    try {
+      fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+      return { path: dst, error: null };
+    } catch (e) {
+      lastErr = e;
+      if (!e || e.code !== 'EEXIST') break;
+    }
+  }
+  return { path: null, error: (lastErr && lastErr.message) || String(lastErr) };
+}
+const TRANSIENT_READ_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN']);
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+async function loadData() {
+  let raw, lastErr = null;
+  // 启动瞬间可能撞上上一实例刚退出或杀毒软件扫描造成的短暂文件占用：仅对瞬时锁做非阻塞有界重试
+  for (let attempt = 0; attempt <= 5; attempt++) {
+    try {
+      raw = fs.readFileSync(DATA_FILE(), 'utf-8');
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (e && e.code === 'ENOENT') return { ok: true, data: null };
+      if (!TRANSIENT_READ_CODES.has(e && e.code) || attempt === 5) break;
+      await sleepMs(120);
+    }
+  }
+  if (lastErr) {
+    const b = copyDataFileUnique('corrupt');
+    let message = (lastErr && lastErr.message) || String(lastErr);
+    if (!b.path) message += `（现场备份失败：${b.error}）`;
+    return { ok: false, error: { code: String((lastErr && lastErr.code) || 'READ_ERROR'), message, corruptBackupPath: b.path } };
+  }
   try {
-    return JSON.parse(fs.readFileSync(DATA_FILE(), 'utf-8'));
+    return { ok: true, data: JSON.parse(raw) };
   } catch (e) {
-    return { tasks: [] };
+    const b = copyDataFileUnique('corrupt');
+    let message = (e && e.message) || String(e);
+    if (!b.path) message += `（损坏文件备份失败：${b.error}）`;
+    return { ok: false, error: { code: String((e && e.code) || 'JSON_PARSE_ERROR'), message, corruptBackupPath: b.path } };
   }
 }
 
@@ -233,6 +283,7 @@ function restoreFromBackup(id) {
   if (path.dirname(srcDir) !== root) return { ok: false, error: '路径越界' };
   if (_backupRunning) return { ok: false, error: '已有备份/恢复任务正在进行中，请稍候' };
   _backupRunning = true;
+  let safetyId = null;
   try {
     if (!fs.existsSync(path.join(srcDir, 'data.json'))) throw new Error('所选备份中缺少 data.json');
     const srcDataRaw = fs.readFileSync(path.join(srcDir, 'data.json'), 'utf-8');
@@ -240,23 +291,18 @@ function restoreFromBackup(id) {
     if (!parsed || (!Array.isArray(parsed.roots) && !Array.isArray(parsed.tasks))) throw new Error('备份 data.json 结构不完整，已取消恢复');
 
     // 1) 恢复前保险存档（若当前有线上数据；存档失败则中止恢复，保护现场）
-    let safetyId = null;
     if (fs.existsSync(DATA_FILE())) {
-      safetyId = 'pre-restore-' + localStampCompact();
+      let candidateId = 'pre-restore-' + localStampCompact();
       let tick = Date.now();
-      while (fs.existsSync(path.join(root, safetyId))) {
+      while (fs.existsSync(path.join(root, candidateId))) {
         tick += 1000; // 同一秒内连续恢复时顺延秒位，保证保险存档名唯一且格式合法
-        safetyId = 'pre-restore-' + localStampCompact(new Date(tick));
+        candidateId = 'pre-restore-' + localStampCompact(new Date(tick));
       }
-      writeFullSnapshotSync(safetyId); // 抛异常会进入 catch，不会改动线上任何文件
+      writeFullSnapshotSync(candidateId); // 抛异常会进入 catch，不会改动线上任何文件
+      safetyId = candidateId;
     }
 
-    // 2) 覆盖恢复 data.json（原子写入）
-    const tmpData = DATA_FILE() + '.restore-tmp';
-    fs.writeFileSync(tmpData, srcDataRaw, 'utf-8');
-    fs.renameSync(tmpData, DATA_FILE());
-
-    // 3) 附件与总结：把备份里的文件独立复制回线上目录（同名覆盖；备份之后新增的线上附件保留在磁盘上，不删，确保零意外丢失）
+    // 2) 附件与总结：先恢复附属文件（同名覆盖；备份之后新增的线上附件保留在磁盘上，不删）
     const stats = { bytes: 0, copied: 0 };
     copySubdirReadOnly(path.join(srcDir, 'attachments'), ATTACH_DIR(), stats);
     copySubdirReadOnly(path.join(srcDir, 'summaries'), SUM_DIR(), stats);
@@ -265,9 +311,37 @@ function restoreFromBackup(id) {
       fs.copyFileSync(path.join(srcDir, 'settings.json'), tmpS);
       fs.renameSync(tmpS, SETTINGS_FILE());
     }
+
+    // 3) 最后提交点：原子替换 data.json
+    const tmpData = DATA_FILE() + '.restore-tmp';
+    fs.writeFileSync(tmpData, srcDataRaw, 'utf-8');
+    fs.renameSync(tmpData, DATA_FILE());
     return { ok: true, safetyId };
   } catch (e) {
-    return { ok: false, error: e.message || String(e) };
+    let rolledBack = false, rollbackError = null;
+    if (!safetyId) {
+      rolledBack = true; // 保险存档未建立，线上从未被本次恢复修改
+    } else {
+      try {
+        const snapDir = path.join(BACKUP_DIR(), safetyId);
+        const tmpData = DATA_FILE() + '.rollback-tmp';
+        fs.copyFileSync(path.join(snapDir, 'data.json'), tmpData);
+        fs.renameSync(tmpData, DATA_FILE());
+        const rbStats = { bytes: 0, copied: 0 };
+        copySubdirReadOnly(path.join(snapDir, 'attachments'), ATTACH_DIR(), rbStats);
+        copySubdirReadOnly(path.join(snapDir, 'summaries'), SUM_DIR(), rbStats);
+        const snapSettings = path.join(snapDir, 'settings.json');
+        if (fs.existsSync(snapSettings)) {
+          const tmpS = SETTINGS_FILE() + '.restore-tmp';
+          fs.copyFileSync(snapSettings, tmpS);
+          fs.renameSync(tmpS, SETTINGS_FILE());
+        }
+        rolledBack = true;
+      } catch (re) {
+        rollbackError = (re && re.message) || String(re);
+      }
+    }
+    return { ok: false, error: (e && e.message) || String(e), rolledBack, safetyId, ...(rollbackError ? { rollbackError } : {}) };
   } finally {
     _backupRunning = false;
   }
@@ -388,16 +462,35 @@ if (gotSingleInstanceLock) app.whenReady().then(() => {
   });
 
   ipcMain.handle('data:load', () => loadData());
-  ipcMain.handle('data:save', (_e, data) => { saveData(data); return true; });
-  // M1 事件日志迁移前的一次性备份：data.json → data.json.pre-migrate.bak（已存在则跳过，不动原文件）
-  ipcMain.handle('data:backupPreMigrate', () => {
+  ipcMain.handle('data:save', (_e, data) => {
+    if (!(data !== null && typeof data === 'object' && !Array.isArray(data) && Array.isArray(data.roots) && Array.isArray(data.eventLog))) {
+      throw new Error('非法 data:save 载荷，已拒绝写入');
+    }
+    saveData(data);
+    return true;
+  });
+  // M1 事件日志迁移前的一次性备份：默认 data.json.pre-migrate.bak；opts.unique 时生成唯一 repair 备份
+  ipcMain.handle('data:backupPreMigrate', (_e, opts) => {
     try {
-      const src = DATA_FILE(), dst = src + '.pre-migrate.bak';
+      const src = DATA_FILE();
+      if (opts && opts.unique === true) {
+        if (!fs.existsSync(src)) return { ok: false, error: '源数据文件不存在' };
+        const b = copyDataFileUnique('repair');
+        if (!b.path) return { ok: false, error: b.error || '备份失败' };
+        return { ok: true, skipped: false, path: b.path };
+      }
+      const dst = src + '.pre-migrate.bak';
       if (fs.existsSync(dst)) return { ok: true, skipped: true };
       if (!fs.existsSync(src)) return { ok: true, skipped: true };
       fs.copyFileSync(src, dst);
-      return { ok: true };
-    } catch (e) { return { error: e.message || String(e) }; }
+      return { ok: true, skipped: false };
+    } catch (e) { return { ok: false, error: e.message || String(e) }; }
+  });
+  ipcMain.handle('shell:openDataDir', async () => {
+    try {
+      const err = await shell.openPath(app.getPath('userData'));
+      return err ? { ok: false, error: err } : { ok: true };
+    } catch (e) { return { ok: false, error: e.message || String(e) }; }
   });
   ipcMain.handle('file:saveAttachment', (_e, { name, mime, bytes }) => saveAttachment(name, mime, bytes));
   ipcMain.handle('file:openAttachment', (_e, storedName) => {
