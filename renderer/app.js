@@ -542,7 +542,7 @@ function moveNode(dragId, targetId, mode) {
     if (mode === 'after') idx++;
   }
   arr.splice(Math.min(idx, arr.length), 0, node);
-  buildIndex(); save(); refresh(); Detail.render(node);
+  buildIndex(); save(); refresh(); if (Detail.taskId === node.id) Detail.render(node);
   return true;
 }
 function detach(id) {
@@ -595,7 +595,7 @@ function toggleComplete(id) {
   const t = getTask(id); if (!t) return;
   if (App.view === 'archived' || isInArchivedTree(t)) { toast('已归档的事项不能修改完成状态，请先移出归档'); return; }
   changeStatus(t, t.status === 'done' ? 'doing' : 'done', 'manual');
-  save(); refresh(); Detail.render(t);
+  save(); refresh(); if (Detail.taskId === t.id) Detail.render(t);
 }
 
 /* 放弃：未完成但综合考虑后无需再做，留痕可恢复（与完成互斥） */
@@ -603,7 +603,7 @@ function toggleAbort(id) {
   const t = getTask(id); if (!t) return;
   if (App.view === 'archived' || isInArchivedTree(t)) { toast('已归档的事项不能修改状态，请先移出归档'); return; }
   changeStatus(t, t.status === 'dropped' ? 'doing' : 'dropped', 'manual');
-  save(); refresh(); Detail.render(t);
+  save(); refresh(); if (Detail.taskId === t.id) Detail.render(t);
   toast(t.status === 'dropped' ? '已标记放弃（留痕，可随时恢复）' : '已恢复进行中');
 }
 
@@ -640,7 +640,7 @@ function setArchive(id, arch) {
       })(t.children, new Set([t]));
     }
     logEvent('archived.changed', t.id, null, { from: prevArch, to: arch, ...(arch && countDesc(t) ? { with_descendants: true } : {}) });
-    save(); refresh(); Detail.render(t);
+    save(); refresh(); if (Detail.taskId === t.id) Detail.render(t);
     toast(arch ? '已归档' : '已移出归档');
   };
   if (arch && t.status !== 'done') {
@@ -1412,7 +1412,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
         shape: 'round-rectangle', 'corner-radius': 16,
         width: 'data(w)', height: 'data(h)', label: 'data(disp)',
         'font-family': FONT, 'font-size': 12, 'font-weight': '500',
-        'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'none',
+        'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'ellipsis', 'text-max-width': 'data(maxW)',
         'border-width': 1.6, 'overlay-opacity': 0,
         'transition-property': 'opacity', 'transition-duration': 120,
       })
@@ -1487,27 +1487,44 @@ function renderEntityGraph(rootEl, refs, mentions) {
       .selector('edge.dim-edge').style({ opacity: 0.12 });
   }
 
-  /* 按像素宽截断文本，避免长英文/URL 撑出超宽胶囊，同时避免 CJK 标签宽度估算偏松 */
-  function textWidth(s, scale) {
-    const k = scale || 1;
+  /* 按节点真实字体测量像素宽截断文本，保证 disp 在任何字号/字重下都不溢出胶囊；
+     另由 Cytoscape text-wrap:ellipsis + text-max-width:data(maxW) 兜底极端字体替换情况。 */
+  let _pillCtx = null;
+  function textWidth(s, font) {
+    if (typeof document !== 'undefined') {
+      try {
+        if (!_pillCtx) { const c = document.createElement('canvas'); _pillCtx = c.getContext('2d'); }
+        if (_pillCtx && _pillCtx.measureText) {
+          _pillCtx.font = font || ('500 12px ' + FONT);
+          const w = _pillCtx.measureText(s).width;
+          if (Number.isFinite(w) && w >= 0) return w;
+        }
+      } catch (e) { /* 回退估算 */ }
+    }
+    // 无 canvas 环境（纯 Node 测试）回退：按字号估算，ASCII 取 0.72 倍字号防宽字符低估
+    const m = /(\d+(?:\.\d+)?)px/.exec(font || '');
+    const fs = m ? Number(m[1]) : 12;
     let w = 0;
-    for (const ch of s) w += (ch.codePointAt(0) > 255 ? 12 : 6.8) * k;
+    for (const ch of s) w += (ch.codePointAt(0) > 255 ? fs : fs * 0.72);
     return w;
   }
   function pillShape(label, opts) {
     const o = opts || {};
-    const maxText = o.maxText || 186, scale = o.scale || 1, pad = o.pad || 30, minW = o.minW || 74;
-    let disp = label, tw = textWidth(label, scale);
+    const maxText = o.maxText || 186, font = o.font || ('500 12px ' + FONT), pad = o.pad || 30, minW = o.minW || 74;
+    let disp = label, tw = textWidth(label, font);
     if (tw > maxText) {
-      let acc = '';
+      let acc = '', accW = 0;
+      const ellW = textWidth('…', font);
       for (const ch of label) {
-        if (textWidth(acc + ch, scale) + 12 > maxText) break;
-        acc += ch;
+        const cw = textWidth(ch, font);
+        if (accW + cw + ellW > maxText) break;
+        acc += ch; accW += cw;
       }
       disp = acc + '…';
-      tw = textWidth(disp, scale);
+      tw = textWidth(disp, font);
     }
-    return { disp, w: Math.max(minW, Math.round(tw + pad)), h: o.h || 30 };
+    const w = Math.max(minW, Math.round(tw + pad));
+    return { disp, w, maxW: Math.max(24, w - Math.round(pad * 0.5)), h: o.h || 30 };
   }
 
   const cy = cytoscape({
@@ -1571,18 +1588,18 @@ function renderEntityGraph(rootEl, refs, mentions) {
       const isGrand = isItem && depth >= 2;
       const isChild = isItem && !isRoot;
       const shape = isGrand
-        ? pillShape('└ ' + shortLabel, { maxText: 140, scale: 0.9, pad: 20, minW: 60, h: 24 })
+        ? pillShape('└ ' + shortLabel, { maxText: 140, font: '500 11px ' + FONT, pad: 20, minW: 60, h: 24 })
         : isChild
-          ? pillShape('↳ ' + shortLabel, { maxText: 152, scale: 0.96, pad: 22, minW: 72, h: 27 })
+          ? pillShape('↳ ' + shortLabel, { maxText: 152, font: '500 11.5px ' + FONT, pad: 22, minW: 72, h: 27 })
           : isRoot
-            ? pillShape(shortLabel, { maxText: 210, pad: 34, minW: 96, h: 36 })
-            : pillShape(shortLabel);
+            ? pillShape(shortLabel, { maxText: 210, font: '700 12.5px ' + FONT, pad: 34, minW: 96, h: 36 })
+            : pillShape(shortLabel, { maxText: 186, font: '500 12px ' + FONT, pad: 30, minW: 74, h: 30 });
       const cls = isItem
         ? 'item ' + (isRoot ? 'root' : isGrand ? 'child grand' : 'child lv1') + (n.archived ? ' arch' : '')
         : n.nodeType; // 'pr' | 'link' | 'mention'
       els.push({
         group: 'nodes',
-        data: { id: n.id, label: n.label, sub: n.sub || '', path: n.path || '', nodeId: n.nodeId || null, w: shape.w, h: n.nodeType === 'item' ? shape.h : 30, disp: shape.disp },
+        data: { id: n.id, label: n.label, sub: n.sub || '', path: n.path || '', nodeId: n.nodeId || null, w: shape.w, maxW: shape.maxW, h: n.nodeType === 'item' ? shape.h : 30, disp: shape.disp },
         classes: cls,
       });
     }
@@ -1659,6 +1676,76 @@ function renderEntityGraph(rootEl, refs, mentions) {
     ns.forEach((x, i) => {
       if (Math.abs(x.position('x') - px[i]) > 1e-4 || Math.abs(x.position('y') - py[i]) > 1e-4) x.position({ x: px[i], y: py[i] });
     });
+  }
+
+  /* 纯几何防重叠：只给 newNodes（{ x, y, w, h } 数组，原地改写 x/y）累加位移，fixedNodes 一律不动。
+     既检查新-新包围盒重叠，也检查新-旧包围盒重叠（separateOverlapsOn 只检查传入数组内部，不能替代）。 */
+  function separateNewFromFixed(newNodes, fixedNodes, pad) {
+    const news = newNodes || [], fixeds = fixedNodes || [];
+    const n = news.length;
+    if (n < 1) return news;
+    const padPx = pad == null ? 10 : pad;
+    const px = news.map((x) => x.x), py = news.map((x) => x.y);
+    const ws = news.map((x) => (x.w || 80) + 6), hs = news.map((x) => (x.h || 32) + 6); // +6 与 separateOverlapsOn 一致覆盖外框余量
+    const fws = fixeds.map((x) => (x.w || 80) + 6), fhs = fixeds.map((x) => (x.h || 32) + 6);
+    // 1) 松弛迭代：新 vs 固定由新节点承担全部位移，新 vs 新双方各半（就近舒展、尽量不动无冲突者）
+    for (let iter = 0; iter < 120; iter++) {
+      let moved = false;
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < fixeds.length; j++) {
+          const hw = (ws[i] + fws[j]) / 2 + padPx, hh = (hs[i] + fhs[j]) / 2 + padPx;
+          const dx = px[i] - fixeds[j].x, dy = py[i] - fixeds[j].y;
+          const ox = hw - Math.abs(dx), oy = hh - Math.abs(dy);
+          if (ox > 0 && oy > 0) {
+            moved = true;
+            if (ox <= oy) px[i] += (dx !== 0 ? (dx > 0 ? 1 : -1) : ((i + j) % 2 === 0 ? 1 : -1)) * (ox + 0.2);
+            else py[i] += (dy !== 0 ? (dy > 0 ? 1 : -1) : ((i + j) % 2 === 0 ? 1 : -1)) * (oy + 0.2);
+          }
+        }
+        for (let j = i + 1; j < n; j++) {
+          const hw = (ws[i] + ws[j]) / 2 + padPx, hh = (hs[i] + hs[j]) / 2 + padPx;
+          const dx = px[j] - px[i], dy = py[j] - py[i];
+          const ox = hw - Math.abs(dx), oy = hh - Math.abs(dy);
+          if (ox > 0 && oy > 0) {
+            moved = true;
+            if (ox < oy) {
+              const s = (dx !== 0 ? (dx > 0 ? 1 : -1) : ((i + j) % 2 === 0 ? 1 : -1)) * (ox / 2 + 0.2);
+              px[i] -= s; px[j] += s;
+            } else {
+              const s = (dy !== 0 ? (dy > 0 ? 1 : -1) : ((i + j) % 2 === 0 ? 1 : -1)) * (oy / 2 + 0.2);
+              py[i] -= s; py[j] += s;
+            }
+          }
+        }
+      }
+      if (!moved) break;
+    }
+    // 2) 收敛兜底：仍重叠的新节点按顺序吸附到周围无碰撞网格槽位（已就位的节点不再被后续移动破坏，严格收敛到 0 重叠）
+    const collides = (i, x, y) => {
+      for (let f = 0; f < fixeds.length; f++) {
+        if (Math.abs(x - fixeds[f].x) < (ws[i] + fws[f]) / 2 + padPx && Math.abs(y - fixeds[f].y) < (hs[i] + fhs[f]) / 2 + padPx) return true;
+      }
+      for (let j = 0; j < n; j++) {
+        if (j === i) continue;
+        if (Math.abs(x - px[j]) < (ws[i] + ws[j]) / 2 + padPx && Math.abs(y - py[j]) < (hs[i] + hs[j]) / 2 + padPx) return true;
+      }
+      return false;
+    };
+    for (let i = 0; i < n; i++) {
+      if (!collides(i, px[i], py[i])) continue;
+      const pitch = Math.max(ws[i], hs[i]) + padPx + 16;
+      outer: for (let ring = 1; ring <= 120; ring++) {
+        for (let gx = -ring; gx <= ring; gx++) {
+          for (let gy = -ring; gy <= ring; gy++) {
+            if (Math.max(Math.abs(gx), Math.abs(gy)) !== ring) continue;
+            const nx = px[i] + gx * pitch, ny = py[i] + gy * pitch;
+            if (!collides(i, nx, ny)) { px[i] = nx; py[i] = ny; break outer; }
+          }
+        }
+      }
+    }
+    news.forEach((x, i) => { x.x = px[i]; x.y = py[i]; });
+    return news;
   }
 
   /* 连通分量并查集：每个连通分量独立排版后再装箱，避免不同家族互相拉扯或交叉穿插 */
@@ -2195,27 +2282,6 @@ function renderEntityGraph(rootEl, refs, mentions) {
     });
   }
 
-  function rebuildEls(warm) {
-    const prevPos = new Map();
-    cy.nodes().forEach((n) => prevPos.set(n.id(), { x: n.position('x'), y: n.position('y') }));
-    closePop(false);
-    cy.elements().remove();
-    cy.add(computeElements());
-    if (cy.nodes().unselectify) cy.nodes().unselectify();
-    // 新增节点放在相邻旧节点附近，配合 randomize:false 保持空间记忆、不从 (0,0) 飞入
-    cy.nodes().forEach((n) => {
-      if (prevPos.has(n.id())) n.position(prevPos.get(n.id()));
-      else {
-        const nb = n.neighborhood('node').toArray().find((m) => prevPos.has(m.id()));
-        const baseP = nb ? prevPos.get(nb.id()) : { x: 0, y: 0 };
-        const seed = n.id().charCodeAt(n.id().length - 1) % 7 - 3;
-        n.position({ x: baseP.x + 40 * seed, y: baseP.y + 55 });
-      }
-    });
-    syncClassesFromPop();
-    runLayout({ randomize: warm ? false : true });
-  }
-
   function updateStats() {
     const items = cy.nodes('.item').length;
     const refsN = cy.nodes('.pr, .link').length;
@@ -2497,31 +2563,112 @@ function renderEntityGraph(rootEl, refs, mentions) {
     if (pickerOpen) renderPickerRows();
   }
 
-  /* 勾选变化：保留其余节点当前位置不打乱布局，新勾入节点放在邻居旁，短暂停顿后平滑收拢到可视区 */
+  /* 统一差量同步图谱元素：按 id 三方对账（移除消失的、保留的原位更新 data/classes 且不动 position、新增的补齐）。
+     fit 显式参数化：{ fit: false } 绝不清 followNodeId、绝不自动 fitGraph；仅当跟随节点已不在画布时才清 followNodeId。 */
   let selFitTimer = null;
-  function applySelectionChange() {
-    const prevPos = new Map();
-    cy.nodes().forEach((n) => prevPos.set(n.id(), { x: n.position('x'), y: n.position('y') }));
-    cy.elements().remove();
-    cy.add(computeElements());
-    if (cy.nodes().unselectify) cy.nodes().unselectify();
-    cy.nodes().forEach((n) => {
-      if (prevPos.has(n.id())) { n.position(prevPos.get(n.id())); return; }
-      const nb = n.neighborhood('node').toArray().find((m) => prevPos.has(m.id()));
-      const baseP = nb ? prevPos.get(nb.id()) : { x: 0, y: 0 };
-      const seed = (n.id().charCodeAt(n.id().length - 1) % 7) - 3;
-      n.position({ x: baseP.x + 45 * seed, y: baseP.y + (seed >= 0 ? 62 : -62) });
+  function syncGraphElements({ fit = false } = {}) {
+    if (destroyed) return;
+    clearTimeout(selFitTimer);
+    selFitTimer = null;
+    const els = computeElements();
+    const wantNodes = els.filter((e) => e.group === 'nodes');
+    const wantEdges = els.filter((e) => e.group === 'edges');
+    const wantNodeById = new Map(wantNodes.map((e) => [e.data.id, e]));
+    const wantEdgeById = new Map(wantEdges.map((e) => [e.data.id, e]));
+
+    const curNodes = cy.nodes().toArray();
+    const curEdges = cy.edges().toArray();
+    const curNodeById = new Map(curNodes.map((n) => [n.id(), n]));
+    const removedEdgeSet = new Set(curEdges.filter((e) => !wantEdgeById.has(e.id())).map((e) => e.id()));
+    const removedNodeSet = new Set(curNodes.filter((n) => !wantNodeById.has(n.id())).map((n) => n.id()));
+    const curEdgeIds = new Set(curEdges.map((e) => e.id()));
+    const addedNodeDefs = wantNodes.filter((e) => !curNodeById.has(e.data.id));
+    const addedEdgeDefs = wantEdges.filter((e) => !curEdgeIds.has(e.data.id));
+
+    cy.batch(() => {
+      // 先删失效边与失效节点；绝不整批删除保留元素的边，避免连线闪烁/丢失
+      curEdges.forEach((e) => { if (removedEdgeSet.has(e.id())) e.remove(); });
+      curNodes.forEach((n) => { if (removedNodeSet.has(n.id())) n.remove(); });
     });
+
+    // 保留节点：原位更新 data（label/disp/w/h/sub/path 等）与结构 classes，不触碰 position / zoom / pan
+    curNodes.forEach((n) => {
+      if (removedNodeSet.has(n.id())) return;
+      const def = wantNodeById.get(n.id());
+      n.data(def.data);
+      n.classes(def.classes);
+    });
+    // 保留边：原位更新 data（如 sw 权重）与 classes
+    curEdges.forEach((e) => {
+      if (removedEdgeSet.has(e.id())) return;
+      const def = wantEdgeById.get(e.id());
+      e.data(def.data);
+      e.classes(def.classes);
+    });
+
+    // 新节点初始位置：优先已有固定邻居均值 + 多圈螺旋偏移；无固定邻居时用当前可视中心反算的模型坐标
+    if (addedNodeDefs.length) {
+      const addedCol = cy.add(addedNodeDefs);
+      const addedList = addedCol && addedCol.toArray
+        ? addedCol.toArray()
+        : addedNodeDefs.map((d) => cy.getElementById(d.data.id));
+      const pan = cy.pan() || { x: 0, y: 0 };
+      const zoom = cy.zoom() || 1;
+      const viewCenter = { x: (cy.width() / 2 - pan.x) / zoom, y: (cy.height() / 2 - pan.y) / zoom };
+      const neighborIdsById = new Map();
+      for (const ed of wantEdges) {
+        const { source, target } = ed.data;
+        if (!neighborIdsById.has(source)) neighborIdsById.set(source, new Set());
+        if (!neighborIdsById.has(target)) neighborIdsById.set(target, new Set());
+        neighborIdsById.get(source).add(target);
+        neighborIdsById.get(target).add(source);
+      }
+      const newGeom = addedList.map((el, idx) => {
+        const nbs = neighborIdsById.get(el.id()) || new Set();
+        const nbPos = [];
+        for (const nid of nbs) {
+          const ne = curNodeById.get(nid);
+          if (ne && !removedNodeSet.has(nid)) nbPos.push(ne.position());
+        }
+        const cx = nbPos.length ? nbPos.reduce((s, p) => s + p.x, 0) / nbPos.length : viewCenter.x;
+        const cy0 = nbPos.length ? nbPos.reduce((s, p) => s + p.y, 0) / nbPos.length : viewCenter.y;
+        const k = idx + 1;
+        const r = 38 * Math.sqrt(k), a = k * 2.399963229728653; // 黄金角多圈螺旋，保证初始坐标互不叠点
+        return { x: cx + r * Math.cos(a), y: cy0 + r * Math.sin(a), w: el.data('w') || 80, h: el.data('h') || 32, el };
+      });
+      const fixedGeom = curNodes.filter((n) => !removedNodeSet.has(n.id())).map((el) => ({
+        x: el.position('x'), y: el.position('y'), w: el.data('w') || 80, h: el.data('h') || 32,
+      }));
+      separateNewFromFixed(newGeom, fixedGeom, 8);
+      cy.batch(() => { newGeom.forEach((g) => g.el.position({ x: g.x, y: g.y })); });
+    }
+
+    // 边随后补齐：新增节点与保留节点间、以及新增节点间的边都在此一次补齐且不重复
+    const readyNodeIds = new Set(cy.nodes().toArray().map((n) => n.id()));
+    const safeEdges = addedEdgeDefs.filter((ed) => readyNodeIds.has(ed.data.source) && readyNodeIds.has(ed.data.target));
+    if (safeEdges.length) cy.add(safeEdges);
+
+    if (cy.nodes().unselectify) cy.nodes().unselectify();
     syncClassesFromPop();
     applyQueryStyles();
     updateStats();
-    if (popNodeId) {
-      if (cy.getElementById(popNodeId).length) positionPop(popNodeId);
-      else closePop(false);
+
+    if (followNodeId && !cy.getElementById(followNodeId).length) followNodeId = null;
+    // 出处浮层同步：实体消失则关闭；仍存在则用最新 baseById 数据重建（刷新 __sources），恢复列表滚动与定位
+    if (popNodeId && !popEl.classList.contains('hidden')) {
+      const fresh = baseById.get(popNodeId);
+      if (!fresh || !cy.getElementById(popNodeId).length) {
+        closePop(false);
+      } else {
+        const oldList = popEl.querySelector('.eg-pop-list');
+        const prevScroll = oldList ? oldList.scrollTop : 0;
+        openEntityPop(fresh);
+        const listEl = popEl.querySelector('.eg-pop-list');
+        if (listEl) listEl.scrollTop = prevScroll;
+        positionPop(popNodeId);
+      }
     }
-    followNodeId = null;
-    clearTimeout(selFitTimer);
-    selFitTimer = setTimeout(() => { if (!destroyed) fitGraph(); }, 150);
+    if (fit) { followNodeId = null; fitGraph(); }
   }
 
   function refreshData(newRefs, newMentions) {
@@ -2541,15 +2688,19 @@ function renderEntityGraph(rootEl, refs, mentions) {
       }
     }
     persistChecked();
-    syncOrphanState();
+    syncSelectionState();
     renderPicker();
-    applySelectionChange();
+    syncGraphElements({ fit: false });
   }
 
   function syncChips() {
     rootEl.querySelectorAll('[data-eg-layer]').forEach((b) => b.classList.toggle('on', !!state[b.dataset.egLayer]));
     rootEl.querySelectorAll('[data-eg-layout]').forEach((b) => b.classList.toggle('on', b.dataset.egLayout === layoutState.mode));
     updatePickerMeta();
+  }
+  function syncSelectionState() {
+    syncOrphanState();
+    syncChips();
   }
   rootEl.querySelectorAll('[data-eg-layer]').forEach((b) => {
     b.onclick = () => {
@@ -2561,14 +2712,15 @@ function renderEntityGraph(rootEl, refs, mentions) {
           list.forEach((n) => { if (nextOn) checkedIds.add(n.id); else checkedIds.delete(n.id); });
         }
         persistChecked();
-        syncOrphanState();
+        syncSelectionState();
         renderPicker();
+        syncGraphElements({ fit: true });
       } else {
         state[k] = !state[k];
         App._egLayers[k] = state[k];
+        syncSelectionState();
+        syncGraphElements({ fit: false }); // 图层开关保留已有节点位置与视角
       }
-      b.classList.toggle('on', !!state[k]);
-      rebuildEls(true); // 图层开关保留已有节点位置记忆
     };
   });
 
@@ -2593,9 +2745,9 @@ function renderEntityGraph(rootEl, refs, mentions) {
         checkedIds.clear();
       }
       persistChecked();
-      syncOrphanState();
+      syncSelectionState();
       renderPicker();
-      applySelectionChange();
+      syncGraphElements({ fit: true });
     };
   });
   pkCatsEl.addEventListener('click', (ev) => {
@@ -2629,9 +2781,9 @@ function renderEntityGraph(rootEl, refs, mentions) {
     if (!ids.length) { pickerTags.delete(tag); return; } // 无重叠的标签本来就不显示，防御性兜底
     ids.forEach((id) => checkedIds.add(id));
     persistChecked();
-    syncOrphanState();
+    syncSelectionState();
     renderPicker();
-    applySelectionChange();
+    syncGraphElements({ fit: true });
     toast(pickerTags.size === 1
       ? '已筛选并勾选「' + st.cat.label + '」∩ 标签「' + tag + '」共 ' + ids.length + ' 项（含子项）'
       : '已按 ' + pickerTags.size + ' 个标签的并集筛选「' + st.cat.label + '」共 ' + ids.length + ' 项（含子项），新命中项已勾选');
@@ -2653,9 +2805,8 @@ function renderEntityGraph(rootEl, refs, mentions) {
       if (row) row.classList.toggle('on', cb.checked);
     });
     persistChecked();
-    syncOrphanState();
-    updatePickerMeta();
-    applySelectionChange();
+    syncSelectionState();
+    syncGraphElements({ fit: true });
     if (sub.size > 1) toast('已' + (cb.checked ? '勾选' : '取消勾选') + '该项及其子孙共 ' + sub.size + ' 项');
   });
   rootEl.querySelectorAll('[data-eg-layout]').forEach((b) => {
@@ -2718,14 +2869,30 @@ function renderEntityGraph(rootEl, refs, mentions) {
 
   renderPicker();
   autoFitUntil = Date.now() + 300;
-  rebuildEls(false);
-  syncChips();
+  cy.add(computeElements()); // 首次挂载全量入图后排版；后续数据/勾选刷新统一走 syncGraphElements 差量对账
+  if (cy.nodes().unselectify) cy.nodes().unselectify();
+  runLayout({ randomize: true });
+  syncSelectionState();
 
   const ctl = {
     _cy: cy,
     setQuery(q) { state.q = q || ''; applyQueryStyles(); },
     refreshData(refs2, mentions2) { refreshData(refs2, mentions2); },
     whenIdle() { return layoutReady; },
+    // 最小只读/调试句柄（供纯 Node 自测与协调者 E2E 验证闭包内状态，不影响业务逻辑）
+    _debug: {
+      get followNodeId() { return followNodeId; },
+      get popNodeId() { return popNodeId; },
+      get selectedId() { return selectedId; },
+      get orphan() { return state.orphan; },
+      openEntityPop(idOrNode) {
+        const n = typeof idOrNode === 'string' ? baseById.get(idOrNode) : idOrNode;
+        if (n) openEntityPop(n);
+        return !!n;
+      },
+      syncGraphElements(opts) { syncGraphElements(opts); },
+      separateNewFromFixed(newNodes, fixedNodes, pad) { return separateNewFromFixed(newNodes, fixedNodes, pad); },
+    },
     destroy() {
       destroyed = true;
       layoutSeq++;
@@ -2940,11 +3107,21 @@ function bindPinboard() {
     let closed = false;
     const done = (commit) => {
       if (closed) return; closed = true;
+      const card = inp.closest('.pin');
       if (commit) {
         const v = inp.value.trim();
         if (v && v !== p.text) { p.text = v; p.ts = Date.now(); save(); }
       }
-      renderPinboard();
+      // 原位恢复 .pin-text，不整块 renderPinboard()：避免 blur 同步重建使 mousedown 目标被摘除而吞掉第一下 click
+      const div = document.createElement('div');
+      div.className = 'pin-text';
+      div.title = '双击编辑';
+      div.textContent = p.text;
+      inp.replaceWith(div);
+      if (card) {
+        const meta = card.querySelector('.pin-meta');
+        if (meta) meta.textContent = pinTime(p.ts);
+      }
     };
     inp.addEventListener('input', () => pinAutoGrow(inp));
     inp.addEventListener('keydown', (ev2) => {
@@ -3605,7 +3782,7 @@ function bindDnd() {
         if (dn) {
           dn.parentId = null;
           App.state.roots.push(dn);
-          buildIndex(); save(); refresh(); Detail.render(n);
+          buildIndex(); save(); refresh(); if (Detail.taskId === n.id) Detail.render(n);
         }
       }
     }
@@ -3683,8 +3860,9 @@ function bindEvents() {
     const v = e.target.value.trim();
     const parentId = e.target.dataset.parent;
     App.addingChild = null;
-    if (v) createChild(parentId, v);
-    renderList();
+    if (v) createChild(parentId, v); // 非空提交时 createChild 内部会 refresh 重建列表
+    const row = e.target.closest('.addchild-row');
+    if (row && row.isConnected) row.remove(); // 空值收起仅局部移除输入行，不 renderList() 以免吞掉后续 click
   });
 
   document.getElementById('search').addEventListener('input', (e) => { App.search = e.target.value.trim(); refresh(); });

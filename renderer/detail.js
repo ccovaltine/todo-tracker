@@ -108,7 +108,7 @@ Detail.render = function (node) {
         </span>
         <button class="d-star ${node.highlight ? 'on' : ''}" id="d-star"${archLock ? ' disabled' : ''} title="${archLock ? '已归档的事项不能修改高亮，请先移出归档' : '高亮'}">${node.highlight ? '★' : '☆'} 高亮</button>
       </div>
-      ${refChips.length ? `<div class="d-refs">${refChips.map((r) => `<button type="button" class="d-ref-chip ${r.kind}" data-refurl="${esc(r.url)}" title="${esc(r.url)} · 点击用默认浏览器打开">${r.kind === 'pr' ? '⛓' : '🔗'} ${esc(r.label)}</button>`).join('')}</div>` : ''}
+      <div id="d-refs-slot" style="display:contents">${refChipsHtml(refChips)}</div>
       <div class="d-tags">
         <span class="d-tags-label">🏷 标签</span>
         ${(node.tags || []).map((t) => `<span class="tag-chip">${esc(t)}<button data-tagdel="${esc(t)}" title="移除标签">✕</button></span>`).join('')}
@@ -259,6 +259,138 @@ Detail.evHtml = function (ev, isLast) {
   </div>`;
 };
 
+/* 标题/备注引用胶囊：与 Detail.render 同一计算口径（可见备注 + 标题读时派生） */
+function detailRefChips(node) {
+  const visNotes = nodeEvents(node.id)
+    .filter((ev) => !ev.hidden && evShowable(ev) && ev.type === 'note.added')
+    .sort((a, b) => Core.tsOf(a) - Core.tsOf(b))
+    .map((ev) => (ev.payload && ev.payload.text) || '');
+  const refEnts = Core.collectNodeRefs(node.title, visNotes);
+  return refEnts.map((ent) => ({
+    url: ent.url, kind: ent.kind, label: Core.shortNamesForRefs([ent], refEnts)[0] || ent.url,
+  }));
+}
+/* 返回引用胶囊 HTML：非空时输出原有完整 <div class="d-refs"> 结构，空时返回 '' */
+function refChipsHtml(t) {
+  const chips = Array.isArray(t) ? t : (t ? detailRefChips(t) : []);
+  return chips.length ? `<div class="d-refs">${chips.map((r) => `<button type="button" class="d-ref-chip ${r.kind}" data-refurl="${esc(r.url)}" title="${esc(r.url)} · 点击用默认浏览器打开">${r.kind === 'pr' ? '⛓' : '🔗'} ${esc(r.label)}</button>`).join('')}</div>` : '';
+}
+/* R4 引用胶囊点击：初次 bind 与局部刷新 chips 后共用同一绑定 */
+function bindRefChips(scope) {
+  (scope || document).querySelectorAll(scope ? '.d-ref-chip' : '#detail-body .d-ref-chip').forEach((b) => {
+    b.onclick = async () => {
+      const url = b.dataset.refurl || '';
+      if (!/^https?:\/\//i.test(url)) { toast('仅支持打开 http/https 链接'); return; }
+      try {
+        const r = await window.api.openExternal(url);
+        if (r && r.ok === false) toast('无法打开链接：' + (r.error || '未知原因'));
+      } catch (err) { toast('无法打开链接：' + (err.message || err)); }
+    };
+  });
+}
+/* 局部更新 #task-list 中该行 .t-wait 徽标（不重建列表 innerHTML，不摘除 mousedown 目标） */
+function updateListWaitBadge(t) {
+  if (!t || t.status !== 'waiting') return;
+  const listBox = document.getElementById('task-list');
+  if (!listBox) return;
+  let row = null;
+  for (const r of listBox.querySelectorAll('.task')) {
+    if (r.dataset && r.dataset.id === t.id) { row = r; break; }
+  }
+  if (!row) return; // 搜索/标签筛选下行不在当前 DOM，待下次列表刷新自然渲染
+  const meta = row.querySelector('.t-meta');
+  if (!meta) return;
+  const title = t.waiting_on ? '等待外部：' + t.waiting_on : '等待外部（未填写等待对象）';
+  const text = t.waiting_on ? '⏸ 等待：' + t.waiting_on : '⏸ 等待外部';
+  const badge = meta.querySelector('.t-wait');
+  if (badge) {
+    badge.title = title;
+    badge.textContent = text;
+  } else {
+    const span = document.createElement('span');
+    span.className = 't-wait';
+    span.title = title;
+    span.textContent = text;
+    meta.appendChild(span);
+  }
+}
+
+/* 局部增量同步当前详情时间轴（与 Detail.render 同一筛选/排序口径）：
+   复用并原位保留所有已存在的 .ev 节点（不动 innerHTML、不摘除正在编辑或 mousedown 目标），只插入缺失事件、移除已消失事件、
+   同步 .tl-count / .last / .drop-hint / .ev-restore。点击事件委托在 #d-scroll 上，新插入节点无需逐个重新绑定。 */
+function syncDetailTimelineLocal(node) {
+  if (!node || Detail.taskId !== node.id) return;
+  const sc = document.getElementById('d-scroll');
+  const tl = sc && sc.querySelector('.timeline');
+  if (!tl) return;
+  const all = nodeEvents(node.id).slice().sort((a, b) => Core.tsOf(a) - Core.tsOf(b));
+  const visible = all.filter((ev) => !ev.hidden && evShowable(ev));
+  const hiddenN = all.filter((ev) => ev.hidden && evShowable(ev)).length;
+  const ordered = App.state.settings.tlAsc ? visible : visible.slice().reverse();
+
+  const evidOf = (el) => {
+    const t = el.querySelector && el.querySelector('.ev-time[data-evid]');
+    return t ? t.dataset.evid : null;
+  };
+  const directByClass = (cls) => Array.from(tl.children).filter((el) => el.classList && el.classList.contains(cls));
+
+  // 空态占位：有事件时移除，无事件时保证存在
+  for (const hint of directByClass('drop-hint')) hint.remove();
+  if (!ordered.length) {
+    const hint = document.createElement('div');
+    hint.className = 'drop-hint';
+    hint.style.padding = '20px 0';
+    hint.textContent = '该分类下暂无动态（试试上方开关）';
+    tl.insertBefore(hint, tl.firstChild);
+  }
+
+  // 按事件 id 建索引（重复 id 的冗余旧节点归入待清理）
+  const byId = new Map(), dup = [];
+  for (const el of directByClass('ev')) {
+    const id = evidOf(el);
+    if (!id) { dup.push(el); continue; }
+    if (byId.has(id)) dup.push(el); else byId.set(id, el);
+  }
+  dup.forEach((el) => el.remove());
+
+  const desired = [];
+  for (const ev of ordered) {
+    let el = byId.get(ev.id) || null;
+    if (el) byId.delete(ev.id);
+    else {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = Detail.evHtml(ev, false).trim();
+      el = tmp.firstElementChild;
+    }
+    if (el) desired.push(el);
+  }
+  for (const el of byId.values()) el.remove(); // 已隐藏/删除/不在可见集合中的旧节点
+
+  // 原位对账：只有位置不对的节点才 insertBefore 移动，已就位的节点完全不被触碰
+  let prev = null;
+  for (let i = 0; i < desired.length; i++) {
+    const el = desired[i];
+    const ref = prev ? prev.nextSibling : tl.firstChild;
+    if (el !== ref) tl.insertBefore(el, ref);
+    el.classList.toggle('last', i === desired.length - 1);
+    prev = el;
+  }
+
+  // 底部「已隐藏 N 条」提示条（unhide-all 由 #d-scroll 委托处理）
+  let restore = directByClass('ev-restore')[0] || null;
+  if (hiddenN) {
+    if (!restore) { restore = document.createElement('div'); restore.className = 'ev-restore'; }
+    const html = `已隐藏 ${hiddenN} 条动态 · <button data-act="unhide-all">显示全部</button>`;
+    if (restore.innerHTML !== html) restore.innerHTML = html;
+    if (restore.parentNode !== tl || restore !== tl.lastElementChild) tl.appendChild(restore);
+  } else if (restore) {
+    restore.remove();
+  }
+
+  const cnt = sc.querySelector('.tl-count');
+  if (cnt) cnt.textContent = `${visible.length} 条`;
+}
+
 function waitFieldInnerHtml(node, archLock) {
   if (!node || node.status !== 'waiting') return '';
   if (node.waiting_on && Detail._waitEditId !== node.id) {
@@ -279,9 +411,36 @@ Detail.bind = function (taskId) {
   titleEl.addEventListener('blur', () => {
     const t = get(); if (!t) return;
     const v = titleEl.textContent.trim();
-    if (v && v !== t.title) {
-      logEvent('node.renamed', t.id, t.parentId || null, { from: t.title, to: v });
-      t.title = v; save(); refresh();
+    if (!v) { titleEl.textContent = t.title; return; }
+    if (v === t.title) { titleEl.textContent = t.title; return; }
+    logEvent('node.renamed', t.id, t.parentId || null, { from: t.title, to: v });
+    t.title = v; save();
+    // M4：局部更新该行标题文本，不调用 refresh()/Detail.render，避免摘除用户 mousedown 目标吞掉首击
+    const listBox = document.getElementById('task-list');
+    if (listBox) {
+      for (const row of listBox.querySelectorAll('.task')) {
+        if (row.dataset && row.dataset.id === t.id) {
+          const titleText = row.querySelector('.t-title-text');
+          if (titleText) titleText.textContent = v;
+          break;
+        }
+      }
+      // 搜索/标签筛选下找不到该行时不强行插入，留待下次筛选/列表刷新自然渲染
+    }
+    const slot = document.getElementById('d-refs-slot');
+    if (slot) {
+      const nextHtml = refChipsHtml(t);
+      if (slot.innerHTML !== nextHtml) {
+        slot.innerHTML = nextHtml;
+        bindRefChips(slot);
+      }
+    }
+    // 时间轴增量补入 node.renamed 等新事件（复用旧节点，不整棵重建）
+    syncDetailTimelineLocal(t);
+    // 实体视图（图谱节点标签 / 引用与提及 Tab）：推迟到当前事件循环之后刷新——blur 发生在 mousedown 阶段，
+    // setTimeout(...,0) 会在 mouseup/click 派发完毕后才执行，因此即使内部重建面板/选择器 DOM 也不会吞掉触发 blur 的首击。
+    if (App.view === 'entity') {
+      setTimeout(() => { if (App.view === 'entity') renderList(); }, 0);
     }
   });
   titleEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { if (e.isComposing || e.keyCode === 229) return; e.preventDefault(); titleEl.blur(); } });
@@ -331,16 +490,7 @@ Detail.bind = function (taskId) {
   };
 
   // R4 引用胶囊：仅用系统默认浏览器打开 http(s) 链接（主进程二次校验协议）
-  document.querySelectorAll('#detail-body .d-ref-chip').forEach((b) => {
-    b.onclick = async () => {
-      const url = b.dataset.refurl || '';
-      if (!/^https?:\/\//i.test(url)) { toast('仅支持打开 http/https 链接'); return; }
-      try {
-        const r = await window.api.openExternal(url);
-        if (r && r.ok === false) toast('无法打开链接：' + (r.error || '未知原因'));
-      } catch (err) { toast('无法打开链接：' + (err.message || err)); }
-    };
-  });
+  bindRefChips();
 
   // 标签：回车添加，✕ 移除（整理动作，不记入事件日志）
   const tagAdd = document.getElementById('d-tag-add');
@@ -432,7 +582,8 @@ Detail.bind = function (taskId) {
     const last = scs.sort((a, b) => Core.tsOf(a) - Core.tsOf(b)).pop();
     if (last) last.payload.waiting_on = v;
     Detail._waitEditId = null;
-    save(); refresh();
+    save();
+    updateListWaitBadge(t); // M4：只局部改该行 .t-wait 徽标，不重建 #task-list 吞掉失焦后的首击
     if (last) {
       const timeEl = document.querySelector(`.ev-time[data-evid="${last.id}"]`);
       const evTitle = timeEl && timeEl.closest('.ev') && timeEl.closest('.ev').querySelector('.ev-title');

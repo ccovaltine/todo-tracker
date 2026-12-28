@@ -498,8 +498,9 @@ const Core = (() => {
     return out;
   }
 
-  /* 「实体」视图的纯函数索引：实时树当前标题 + eventLog 中未隐藏的 note.added 备注文本读时派生，
-     不存储、不改数据；deleted 幽灵节点不在树中自然不出现。sources 逐段记录出处（标题 / 具体备注事件）。 */
+  /* 「实体」视图的纯函数索引：实时树未放弃事项当前标题 + eventLog 中未隐藏的 note.added 备注文本读时派生，
+     不存储、不改数据；deleted 幽灵节点不在树中自然不出现；已放弃（dropped/aborted）事项及其子树与图谱口径一致地排除
+     （归档事项仍保留，来源中以 nodeArchived 标注）。sources 逐段记录出处（标题 / 具体备注事件）。 */
   function liveEntitySegments(roots, eventLog) {
     const notesByNode = new Map();
     for (const e of asArray(eventLog)) {
@@ -512,6 +513,7 @@ const Core = (() => {
     (function walk(list, inArch, path, ancestors) {
       for (const n of asArray(list)) {
         if (!n || typeof n !== 'object' || ancestors.has(n)) continue;
+        if (n.status === 'dropped' || n.aborted) continue; // 已放弃卡片连同其子树不计入实体来源（与 buildEntityGraph 同口径）
         const arch = inArch || !!n.archived;
         const pathTitles = path.concat(n.title);
         segs.push({ node: n, nodeArchived: arch, pathTitles, field: 'title', eventId: null, text: n.title || '', occurred_at: null, at: Number(n.updatedAt) || 0 });
@@ -597,10 +599,14 @@ const Core = (() => {
     const menIdx = mentions || collectMentionIndex(roots, eventLog);
     const nodes = [];
     const edges = [];
+    const itemUpdatedAt = new Map(); // nodeId -> 有限毫秒时间戳（sources 无 occurred_at 时兜底）
     (function walk(list, inArch, pathArr, parentId, ancestors) {
       for (const n of asArray(list)) {
         if (!n || typeof n !== 'object' || ancestors.has(n)) continue;
         if (n.status === 'dropped' || n.aborted) continue; // 已放弃卡片连同其子树不进图谱
+        const nu = Number(n.updatedAt);
+        const ms = Number.isFinite(nu) ? nu : (typeof n.updatedAt === 'string' ? Date.parse(n.updatedAt) : 0);
+        itemUpdatedAt.set(n.id, Number.isFinite(ms) ? ms : 0);
         const arch = inArch || !!n.archived;
         const myPath = pathArr.concat(n.title || '');
         nodes.push({
@@ -626,12 +632,22 @@ const Core = (() => {
     };
     const liveItemIds = new Set(nodes.map((n) => n.id));
     const liveSources = (list) => (list || []).filter((s) => liveItemIds.has('i:' + s.nodeId));
+    // 与 liveSources 同口径：sources 经 sortSourcesDesc 已剥离 _at，按 occurred_at（非法/缺失回退事项 updatedAt）取最大值
+    const sourceLastAt = (sources) => {
+      let mx = 0;
+      for (const s of sources || []) {
+        let ts = s.occurred_at ? Date.parse(s.occurred_at) : NaN;
+        if (!Number.isFinite(ts)) ts = itemUpdatedAt.get(s.nodeId) || 0;
+        if (ts > mx) mx = ts;
+      }
+      return mx || 0;
+    };
     for (const r of refIdx) {
       const sources = liveSources(r.sources);
       if (!sources.length) continue; // 仅剩已放弃事项的引用实体不显示
       nodes.push({
         id: 'r:' + r.key, nodeType: r.kind === 'pr' ? 'pr' : 'link', label: r.label,
-        sub: r.url, url: r.url, count: r.count, lastAt: r.lastAt || 0,
+        sub: r.url, url: r.url, count: sources.length, lastAt: sourceLastAt(sources),
         sources, hasRel: false,
       });
       addEntityEdges('r:' + r.key, sources, 'ref');
@@ -641,7 +657,7 @@ const Core = (() => {
       if (!sources.length) continue;
       nodes.push({
         id: 'm:' + m.token, nodeType: 'mention', label: m.label, token: m.token,
-        count: m.count, lastAt: m.lastAt || 0, sources, hasRel: false,
+        count: sources.length, lastAt: sourceLastAt(sources), sources, hasRel: false,
       });
       addEntityEdges('m:' + m.token, sources, 'mention');
     }
