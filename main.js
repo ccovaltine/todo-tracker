@@ -184,6 +184,7 @@ let _backupRunning = false;
 // 绝不用 JSON.parse 阻断恢复本身；月度正式备份不传此项，继续拒绝把损坏 JSON 覆盖进月备。
 function writeFullSnapshotSync(folderName, opts = {}) {
   const allowInvalidDataJson = !!opts.allowInvalidDataJson;
+  const allowMissingDataJson = !!opts.allowMissingDataJson; // 仅用于线上本无 data.json 时的恢复前保险存档
   const root = BACKUP_DIR();
   const stamp = Date.now() + '-' + crypto.randomBytes(3).toString('hex');
   const tmpName = `.building-${folderName}-${stamp}`;
@@ -195,8 +196,13 @@ function writeFullSnapshotSync(folderName, opts = {}) {
     fs.mkdirSync(tmpDir, { recursive: true });
     // 1) 独立物理复制全部数据（data.json 以原始 Buffer 字节复制，不经过编码/序列化转换）
     const stats = { bytes: 0, copied: 0 };
-    const dataBuf = fs.readFileSync(DATA_FILE());
-    fs.writeFileSync(path.join(tmpDir, 'data.json'), dataBuf);
+    let dataBuf = null;
+    if (fs.existsSync(DATA_FILE())) {
+      dataBuf = fs.readFileSync(DATA_FILE());
+      fs.writeFileSync(path.join(tmpDir, 'data.json'), dataBuf);
+    } else if (!allowMissingDataJson) {
+      throw new Error('data.json 尚不存在，无法建立完整备份');
+    }
     for (const f of ['settings.json', 'window-state.json']) {
       const s = path.join(app.getPath('userData'), f);
       if (fs.existsSync(s)) { fs.copyFileSync(s, path.join(tmpDir, f)); stats.bytes += fs.statSync(s).size; }
@@ -204,13 +210,21 @@ function writeFullSnapshotSync(folderName, opts = {}) {
     copySubdirReadOnly(path.join(app.getPath('userData'), 'attachments'), path.join(tmpDir, 'attachments'), stats);
     copySubdirReadOnly(path.join(app.getPath('userData'), 'summaries'), path.join(tmpDir, 'summaries'), stats);
 
-    // 2) 完整性校验：附件文件数必须与源目录完全一致；月度备份额外要求 data.json 为合法 JSON
-    if (!allowInvalidDataJson) JSON.parse(dataBuf.toString('utf-8'));
+    // 2) 完整性校验：附件文件数必须与源目录完全一致；月度备份额外要求 data.json 为合法 JSON 且含 roots/tasks 数组
+    if (!allowInvalidDataJson) {
+      if (!dataBuf) throw new Error('data.json 不存在，已取消备份');
+      let parsed = null;
+      try { parsed = JSON.parse(dataBuf.toString('utf-8')); } catch (e) { throw new Error('data.json 不是合法 JSON，已取消备份'); }
+      if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.roots) && !Array.isArray(parsed.tasks))) {
+        throw new Error('data.json 结构不完整（缺少有效的 roots/tasks 数组），已取消备份');
+      }
+    }
     const srcAttCount = readDirFileCount(path.join(app.getPath('userData'), 'attachments'));
     const bakAttCount = readDirFileCount(path.join(tmpDir, 'attachments'));
     if (srcAttCount !== bakAttCount) throw new Error(`附件数量校验不一致（源 ${srcAttCount} / 备份 ${bakAttCount}）`);
 
-    const info = { id: folderName, month: BACKUP_MONTH_RE.test(folderName) ? folderName : undefined, kind: BACKUP_MONTH_RE.test(folderName) ? 'month' : 'pre-restore', at: new Date().toISOString(), dataBytes: dataBuf.length, totalBytes: stats.bytes + dataBuf.length, attachmentCount: bakAttCount };
+    const dataLen = dataBuf ? dataBuf.length : 0;
+    const info = { id: folderName, month: BACKUP_MONTH_RE.test(folderName) ? folderName : undefined, kind: BACKUP_MONTH_RE.test(folderName) ? 'month' : 'pre-restore', at: new Date().toISOString(), dataBytes: dataLen, totalBytes: stats.bytes + dataLen, attachmentCount: bakAttCount };
     fs.writeFileSync(path.join(tmpDir, 'backup-info.json'), JSON.stringify(info, null, 2), 'utf-8');
 
     // 3) 落位：若目标已存在，先改名为 .old-* 暂存，再把新目录改名为正式目录，最后才清理 .old-*
@@ -275,74 +289,124 @@ function listBackupArchives() {
   return out;
 }
 
+// 仅删除普通文件（不碰同名目录），任何异常都忽略；用于清理临时文件与新增总结
+function safeUnlinkFile(p) {
+  try {
+    if (p && fs.existsSync(p) && fs.statSync(p).isFile()) fs.unlinkSync(p);
+  } catch (_) {}
+}
+
 // 从指定备份恢复：先为当前线上数据建立「恢复前保险存档」，成功后才覆盖恢复；绝不删除线上多余附件文件
 function restoreFromBackup(id) {
   id = String(id || '');
-  if (!BACKUP_ID_RE.test(id)) return { ok: false, error: '非法备份标识' };
+  if (!BACKUP_ID_RE.test(id)) return { ok: false, error: '非法备份标识', rolledBack: false, untouched: true, safetyId: null };
   const root = path.resolve(BACKUP_DIR());
   const srcDir = path.resolve(root, id);
-  if (path.dirname(srcDir) !== root) return { ok: false, error: '路径越界' };
-  if (_backupRunning) return { ok: false, error: '已有备份/恢复任务正在进行中，请稍候' };
+  if (path.dirname(srcDir) !== root) return { ok: false, error: '路径越界', rolledBack: false, untouched: true, safetyId: null };
+  if (_backupRunning) return { ok: false, error: '已有备份/恢复任务正在进行中，请稍候', rolledBack: false, untouched: true, safetyId: null };
   _backupRunning = true;
   let safetyId = null;
+  let step2Started = false;
+  let preSummaryNames = new Set();
+  const tmpData = DATA_FILE() + '.restore-tmp';
+  const tmpRollbackData = DATA_FILE() + '.rollback-tmp';
+  const tmpSettings = SETTINGS_FILE() + '.restore-tmp';
   try {
     if (!fs.existsSync(path.join(srcDir, 'data.json'))) throw new Error('所选备份中缺少 data.json');
     const srcDataRaw = fs.readFileSync(path.join(srcDir, 'data.json'), 'utf-8');
     const parsed = JSON.parse(srcDataRaw);
-    if (!parsed || (!Array.isArray(parsed.roots) && !Array.isArray(parsed.tasks))) throw new Error('备份 data.json 结构不完整，已取消恢复');
+    if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.roots) && !Array.isArray(parsed.tasks))) throw new Error('备份 data.json 结构不完整，已取消恢复');
 
-    // 1) 恢复前保险存档（若当前有线上数据；存档失败则中止恢复，保护现场）
-    if (fs.existsSync(DATA_FILE())) {
+    // 1) 恢复前保险存档（线上无 data.json 时也完整存档 settings/attachments/summaries；存档失败则中止恢复，保护现场）
+    const hasOnlineData = fs.existsSync(DATA_FILE());
+    {
       let candidateId = 'pre-restore-' + localStampCompact();
       let tick = Date.now();
       while (fs.existsSync(path.join(root, candidateId))) {
         tick += 1000; // 同一秒内连续恢复时顺延秒位，保证保险存档名唯一且格式合法
         candidateId = 'pre-restore-' + localStampCompact(new Date(tick));
       }
-      writeFullSnapshotSync(candidateId, { allowInvalidDataJson: true }); // 线上 data.json 可能正是损坏文件：原样字节入保险存档；抛异常不会改动线上任何文件
+      writeFullSnapshotSync(candidateId, hasOnlineData
+        ? { allowInvalidDataJson: true }
+        : { allowInvalidDataJson: true, allowMissingDataJson: true });
       safetyId = candidateId;
     }
 
+    // 进入第 2 步前记录线上既有 summary 文件名，并把第 3 步要提交的 data.json 临时文件提前写盘
+    try {
+      for (const ent of fs.readdirSync(SUM_DIR(), { withFileTypes: true })) {
+        if (ent.isFile()) preSummaryNames.add(ent.name);
+      }
+    } catch (e) { /* summaries 目录不存在视为空 */ }
+    fs.writeFileSync(tmpData, srcDataRaw, 'utf-8'); // 写盘失败在此暴露（线上附属文件尚未改动）
+
     // 2) 附件与总结：先恢复附属文件（同名覆盖；备份之后新增的线上附件保留在磁盘上，不删）
+    step2Started = true;
     const stats = { bytes: 0, copied: 0 };
     copySubdirReadOnly(path.join(srcDir, 'attachments'), ATTACH_DIR(), stats);
     copySubdirReadOnly(path.join(srcDir, 'summaries'), SUM_DIR(), stats);
     if (fs.existsSync(path.join(srcDir, 'settings.json'))) {
-      const tmpS = SETTINGS_FILE() + '.restore-tmp';
-      fs.copyFileSync(path.join(srcDir, 'settings.json'), tmpS);
-      fs.renameSync(tmpS, SETTINGS_FILE());
+      fs.copyFileSync(path.join(srcDir, 'settings.json'), tmpSettings);
+      fs.renameSync(tmpSettings, SETTINGS_FILE());
     }
 
-    // 3) 最后提交点：原子替换 data.json
-    const tmpData = DATA_FILE() + '.restore-tmp';
-    fs.writeFileSync(tmpData, srcDataRaw, 'utf-8');
+    // 3) 最后提交点：原子替换 data.json（tmpData 已在第 2 步前写盘就绪）
     fs.renameSync(tmpData, DATA_FILE());
     return { ok: true, safetyId };
   } catch (e) {
-    let rolledBack = false, rollbackError = null;
-    if (!safetyId) {
-      rolledBack = true; // 保险存档未建立，线上从未被本次恢复修改
-    } else {
-      try {
-        const snapDir = path.join(BACKUP_DIR(), safetyId);
-        const tmpData = DATA_FILE() + '.rollback-tmp';
-        fs.copyFileSync(path.join(snapDir, 'data.json'), tmpData);
-        fs.renameSync(tmpData, DATA_FILE());
-        const rbStats = { bytes: 0, copied: 0 };
-        copySubdirReadOnly(path.join(snapDir, 'attachments'), ATTACH_DIR(), rbStats);
-        copySubdirReadOnly(path.join(snapDir, 'summaries'), SUM_DIR(), rbStats);
-        const snapSettings = path.join(snapDir, 'settings.json');
-        if (fs.existsSync(snapSettings)) {
-          const tmpS = SETTINGS_FILE() + '.restore-tmp';
-          fs.copyFileSync(snapSettings, tmpS);
-          fs.renameSync(tmpS, SETTINGS_FILE());
-        }
-        rolledBack = true;
-      } catch (re) {
-        rollbackError = (re && re.message) || String(re);
-      }
+    const errMsg = (e && e.message) || String(e);
+    if (!step2Started) {
+      // 第 2 步尚未开始：线上 data.json/settings.json/summaries/attachments 均未被本次恢复写入或覆盖
+      safeUnlinkFile(tmpData);
+      return { ok: false, error: errMsg, rolledBack: false, untouched: true, safetyId };
     }
-    return { ok: false, error: (e && e.message) || String(e), rolledBack, safetyId, ...(rollbackError ? { rollbackError } : {}) };
+    // 已进入第 2 步：依据 pre-restore 保险存档逐项回滚，任何一项失败都不能谎报 rolledBack:true
+    let rollbackError = null;
+    const rbStep = (fn) => {
+      try { fn(); } catch (re) { if (!rollbackError) rollbackError = (re && re.message) || String(re); }
+    };
+    const snapDir = safetyId ? path.join(BACKUP_DIR(), safetyId) : '';
+    rbStep(() => {
+      const snapData = path.join(snapDir, 'data.json');
+      if (safetyId && fs.existsSync(snapData)) {
+        fs.copyFileSync(snapData, tmpRollbackData);
+        fs.renameSync(tmpRollbackData, DATA_FILE());
+      } else if (fs.existsSync(DATA_FILE())) {
+        if (fs.statSync(DATA_FILE()).isFile()) fs.unlinkSync(DATA_FILE()); // 线上原本没有 data.json，删除本次提交出的文件
+      }
+    });
+    rbStep(() => {
+      const snapSettings = path.join(snapDir, 'settings.json');
+      if (safetyId && fs.existsSync(snapSettings)) {
+        fs.copyFileSync(snapSettings, tmpSettings);
+        fs.renameSync(tmpSettings, SETTINGS_FILE());
+      } else if (fs.existsSync(SETTINGS_FILE())) {
+        fs.unlinkSync(SETTINGS_FILE()); // 线上原本无 settings.json：严格删除本次拷入的文件，失败计入 rollbackError
+      }
+    });
+    rbStep(() => {
+      const rbStats = { bytes: 0, copied: 0 };
+      copySubdirReadOnly(path.join(snapDir, 'attachments'), ATTACH_DIR(), rbStats);
+      copySubdirReadOnly(path.join(snapDir, 'summaries'), SUM_DIR(), rbStats);
+    });
+    // 清理第 2 步从备份新拷入的 summary：逐个独立容错，同名目录/占用文件不影响其余回滚项
+    try {
+      const srcSumm = path.join(srcDir, 'summaries');
+      if (fs.existsSync(srcSumm)) {
+        for (const ent of fs.readdirSync(srcSumm, { withFileTypes: true })) {
+          if (!ent.isFile() || !ent.name.endsWith('.md') || preSummaryNames.has(ent.name)) continue;
+          try { safeUnlinkFile(path.join(SUM_DIR(), ent.name)); } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    safeUnlinkFile(tmpData);
+    safeUnlinkFile(tmpRollbackData);
+    safeUnlinkFile(tmpSettings);
+    const rolledBack = !rollbackError;
+    return {
+      ok: false, error: errMsg, rolledBack, untouched: false, safetyId,
+      ...(rollbackError ? { rollbackError: String(rollbackError) } : {}),
+    };
   } finally {
     _backupRunning = false;
   }
@@ -535,6 +599,7 @@ if (gotSingleInstanceLock) app.whenReady().then(() => {
     return out;
   });
   ipcMain.handle('summary:write', (_e, date, text) => {
+    if (_backupRunning) return false; // 恢复/备份临界期内拒绝写总结 md，避免与快照/回滚交错
     if (!SAFE_DATE.test(String(date))) return false;
     try {
       const dir = SUM_DIR();

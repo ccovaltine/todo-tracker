@@ -93,7 +93,10 @@ function renderBackupModal(st) {
     document.body.appendChild(ov);
     ov.addEventListener('click', onBackupModalClick);
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && ov.classList.contains('show')) closeBackupModal();
+      if (e.key !== 'Escape') return;
+      const cf = document.getElementById('confirm-ov');
+      if (cf && cf.classList.contains('show')) return; // 上层确认框打开时不抢关备份弹窗
+      if (ov.classList.contains('show')) closeBackupModal();
     });
   }
   ov.classList.add('show');
@@ -214,10 +217,18 @@ async function onBackupModalClick(e) {
     if (!yes) return;
     App._bkBusy = true; App._bkErr = null; App._bkErrNeedReload = false; renderBackupModal();
     try {
-      await saveNow(); // 先把防抖中的最新改动落盘
-      const r = await window.api.backupNow();
-      if (r && r.ok) toast(`已完整备份到 backups\\${r.info.month}（附件 ${r.info.attachmentCount} 个）`);
-      else App._bkErr = '备份未完成：' + ((r && r.error) || '未知原因');
+      const saved = await saveNow(); // 先把防抖中的最新改动落盘
+      if (saved !== true) {
+        // 落盘失败或写冻结时绝不备份：否则会把未落盘的最新改动丢掉、甚至把旧盘数据当成最新数据备份
+        App._bkErr = isWriteLocked()
+          ? '当前处于写保护状态，已取消备份（避免把旧盘数据当成最新数据备份）'
+          : '当前修改未能落盘（data.json 保存失败），已取消备份以防备份旧数据。请先处理磁盘写入问题后重试';
+        toast(App._bkErr);
+      } else {
+        const r = await window.api.backupNow();
+        if (r && r.ok) toast(`已完整备份到 backups\\${r.info.month}（附件 ${r.info.attachmentCount} 个）`);
+        else App._bkErr = '备份未完成：' + ((r && r.error) || '未知原因');
+      }
     } catch (err) { App._bkErr = '备份失败：' + (err.message || err); }
     App._bkBusy = false;
     const st2 = await fetchBackupStatus();
@@ -235,8 +246,18 @@ async function onBackupModalClick(e) {
     if (!yes) return;
     App._bkTab = 'restore'; App._bkBusy = true; App._bkErr = null; App._bkErrNeedReload = false; renderBackupModal();
     // 恢复前先把防抖中的最新改动落盘，使主进程 pre-restore 保险存档包含最新状态；
-    // 若当前处于 _dataBlocked 写冻结，saveNow 会因 isWriteLocked() 安全跳过，不会写坏盘。
-    try { await saveNow(); } catch (_) {}
+    // 若当前处于 _dataBlocked 写冻结，saveNow 会因 isWriteLocked() 安全跳过（安全设计而非写失败），直接进恢复。
+    if (!isWriteLocked()) {
+      let saved = false;
+      try { saved = await saveNow(); } catch (_) { saved = false; }
+      if (saved !== true) {
+        const goOn = await uiConfirm(
+          '当前有未成功写入磁盘的修改（data.json 保存失败）。继续恢复会丢失这些未落盘的内存修改，且恢复前保险存档也无法包含它们。\n\n确定要放弃这部分未落盘修改并继续恢复吗？',
+          { okText: '放弃未落盘修改并继续', danger: true }
+        );
+        if (!goOn) { App._bkBusy = false; renderBackupModal(App._bkStatus); return; } // 不置 _restoring、不调 backupRestore
+      }
+    }
     // 关键：恢复期间冻结渲染进程的自动/卸载落盘，防止内存旧状态把刚恢复的 data.json 覆盖回去
     App._restoring = true;
     clearTimeout(App._saveTimer); App._saveTimer = null;
@@ -247,11 +268,20 @@ async function onBackupModalClick(e) {
         setTimeout(() => { location.reload(); }, 500);
         return; // 保持 App._restoring = true 直到 reload，阻止 beforeunload 保存旧内存
       }
+      if (r && r.untouched === true) {
+        // 主进程确认第 2 步前即失败，线上磁盘完全未被本次恢复改动：解除本次 _restoring 写锁，
+        // isWriteLocked() 自然回落到 App._dataBlocked 原状态，允许用户关闭窗口继续工作或另选备份。
+        App._restoring = false; App._bkBusy = false;
+        App._bkErr = '恢复未完成：' + ((r && r.error) || '未知原因') + '。本次恢复未改动当前磁盘数据，可关闭窗口继续工作或另选备份。';
+        App._bkErrNeedReload = false;
+        toast('恢复未完成，当前数据未被改动');
+        renderBackupModal();
+        return;
+      }
       if (r && r.rolledBack === true) {
-        // 主进程确认线上磁盘已回滚/未改动：保持写锁（App._restoring 不解除），展示具体失败原因，
-        // 由用户点击「放弃当前内存，重新加载磁盘数据」显式重读；不再 500ms 自动 reload 把错误原因刷掉。
+        // 线上已回滚到恢复前快照，但当前内存仍是恢复前编辑态：保持写锁与显式重读设计，文案准确说明回滚状态。
         App._bkBusy = false;
-        App._bkErr = '恢复未完成：' + ((r && r.error) || '未知原因') + '。当前数据未被覆盖（已回滚/未改动），写保护继续保持。';
+        App._bkErr = '恢复未完成：' + ((r && r.error) || '未知原因') + '。线上数据已回滚到恢复前快照，当前内存仍为恢复前的编辑状态；请点击下方按钮重新加载磁盘数据，不要继续保存旧内存。';
         App._bkErrNeedReload = true;
         toast('恢复未完成，已保护原数据（详见弹窗说明）');
         renderBackupModal();
@@ -301,13 +331,23 @@ function uiConfirm(msg, opts = {}) {
         </div>
       </div>`;
     ov.classList.add('show');
+    let settled = false;
     const done = (v) => {
+      if (settled) return; // 幂等：防止按钮点击与键盘等并发重复清理/resolve
+      settled = true;
       ov.classList.remove('show');
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
       resolve(v);
     };
-    const onKey = (e) => { if (e.key === 'Escape') done(false); };
-    document.addEventListener('keydown', onKey);
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (e.isComposing || e.keyCode === 229) return; // 输入法选词 Esc 不误关确认框
+      // capture 阶段拦截并停止传播，避免早于本框注册的底层冒泡 Esc（如备份中心）一并关闭
+      e.preventDefault();
+      e.stopPropagation();
+      done(false);
+    };
+    document.addEventListener('keydown', onKey, true);
     ov.querySelectorAll('.cf-btn').forEach((b) => { b.onclick = () => done(b.dataset.r === '1'); });
     ov.onclick = (e) => { if (e.target === ov) done(false); };
     const ok = ov.querySelector('.cf-btn.primary, .cf-btn.danger');
@@ -324,6 +364,7 @@ function onSaveFail(err) {
     _lastSaveErrAt = now;
     toast('保存失败：无法写入 data.json（' + ((err && err.message) || String(err)) + '）。请及时备份或重启后重试');
   }
+  return false;
 }
 function isWriteLocked() { return !!(App._restoring || App._dataBlocked); }
 function saveNow() { // 立即落盘（物理删除附件文件等不可撤销动作后调用，避免先删文件后落盘的窗口期）
@@ -331,7 +372,9 @@ function saveNow() { // 立即落盘（物理删除附件文件等不可撤销�
   App._saveTimer = null;
   App._noteTextCache = null;
   if (isWriteLocked()) return Promise.resolve(false);
-  return Promise.resolve(window.api.saveData(App.state)).catch(onSaveFail);
+  return Promise.resolve(window.api.saveData(App.state))
+    .then((r) => { if (r === false) { onSaveFail(new Error('saveData returned false')); return false; } return true; })
+    .catch(onSaveFail);
 }
 function save() {
   App._noteTextCache = null;
@@ -364,7 +407,7 @@ function logEvent(type, nodeId, parentId, payload, opts = {}) {
   if (n) n.updatedAt = Date.now();
   // 工作痕迹驱动状态（用户已确认规则）：写备注 / 添加节点产物 → 自身 todo→doing 并沿祖先链向上推进。
   // 只挂钩这两类事件，changeStatus 产生的 status.changed 不会再次触发，递归安全。
-  if (!App._restoring && (type === 'note.added' || type === 'attachment.added')) {
+  if (!isWriteLocked() && (type === 'note.added' || type === 'attachment.added')) {
     autoStartByActivity(n, type === 'note.added' ? 'auto_first_note' : 'auto_activity');
   }
   return e;
@@ -586,6 +629,10 @@ function createChild(parentId, title) {
   const pE = App.index.get(parentId);
   if (!pE || pE.level >= 3 || !title.trim()) return null;
   const p = pE.node;
+  if (App.view === 'archived' || isInArchivedTree(p) || Core.isTerminal(p.status)) {
+    toast('已完成、已放弃或已归档的事项下不能添加未完成分项，请先恢复该事项或移出归档');
+    return null;
+  }
   const c = makeNode(title.trim(), p.priority, '');
   c.parentId = p.id;
   logEvent('node.created', c.id, p.id, { title: c.title }); // R1：不再向父项发结构回声
@@ -652,6 +699,7 @@ function setArchive(id, arch) {
 }
 
 function deleteNode(id) {
+  if (isWriteLocked()) { toast('当前处于写保护状态，未删除事项'); return; }
   const e = App.index.get(id); if (!e) return;
   // 整棵子树在事件日志里的产物事件：附件文件一并清理（stored_name 全局唯一，无他处引用）；
   // 事件本体按 spec 保留在日志中（payload.gone 标记文件已随节点删除）
@@ -863,7 +911,7 @@ function rowHtml(n, level) {
   const archLock = App.view === 'archived' || isInArchivedTree(n);
   const tickTitle = archLock ? '已归档（移出归档后才能修改完成状态）' : (n.status === 'dropped' ? '已放弃 · 点击标记完成' : '完成/恢复');
   const acts = [];
-  if (level < 3 && App.view !== 'archived') acts.push(`<button class="t-ico" data-act="addchild" data-id="${n.id}" title="添加分项">＋</button>`);
+  if (level < 3 && !archLock && !Core.isTerminal(n.status)) acts.push(`<button class="t-ico" data-act="addchild" data-id="${n.id}" title="添加分项">＋</button>`);
   if (App.view === 'archived') acts.push(`<button class="t-ico" data-act="restore" data-id="${n.id}" title="移出归档">↩</button>`);
 
   let html = `
@@ -3032,19 +3080,34 @@ function layoutPinCols() {
 }
 
 async function addPinFiles(files) {
+  if (isWriteLocked()) { toast('当前处于写保护状态，附件未添加'); return; }
+  const pendingPins = []; // 本批暂存，整批未中断才入内存并落盘，避免中途触发写锁造成内存与磁盘附件分叉
   for (const f of files) {
+    if (isWriteLocked()) break;
     try {
       const buf = await f.arrayBuffer();
+      if (isWriteLocked()) break;
       const meta = await window.api.saveAttachment(f.name || '剪贴板图片.png', f.type || 'application/octet-stream', buf);
-      App.state.pinboard.unshift({ // 新便签排最前（左上角）
+      if (isWriteLocked()) {
+        try { await window.api.deleteAttachment(meta.storedName); } catch (_) {}
+        break;
+      }
+      pendingPins.push({
         id: uid(), ts: Date.now(),
         type: (meta.mime || '').startsWith('image/') ? 'image' : 'file',
         file: { storedName: meta.storedName, name: meta.name, mime: meta.mime, size: meta.size },
       });
     } catch (err) { toast('图片保存失败：' + (err.message || err)); }
   }
-  save(); renderPinboard();
-  toast(`置顶区已添加 ${files.length} 项`);
+  if (isWriteLocked()) { // 本批期间进入写锁：回滚本批已写入的物理附件，不碰 pinboard 内存
+    for (const p of pendingPins) {
+      try { await window.api.deleteAttachment(p.file.storedName); } catch (_) {}
+    }
+    toast('当前处于写保护状态，已取消本次附件添加');
+    return;
+  }
+  for (const p of pendingPins) App.state.pinboard.unshift(p); // 新便签排最前（左上角），与原逐个 unshift 顺序一致
+  if (pendingPins.length) { save(); renderPinboard(); toast(`置顶区已添加 ${pendingPins.length} 项`); }
 }
 
 function bindPinboard() {
@@ -3055,6 +3118,7 @@ function bindPinboard() {
   wrap.addEventListener('click', async (e) => {
     const del = e.target.closest('[data-del]');
     if (del) {
+      if (isWriteLocked()) { toast('当前处于写保护状态，未删除附件'); return; }
       const pin = App.state.pinboard.find((x) => x.id === del.dataset.del);
       if (pin && pin.file) window.api.deleteAttachment(pin.file.storedName); // 附件文件一并删除（storedName 唯一，无他处引用）
       App.state.pinboard = App.state.pinboard.filter((p) => p.id !== del.dataset.del);
@@ -3236,6 +3300,7 @@ function bindPaste() {
     const files = [];
     for (const it of items) if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); }
     if (!files.length) return; // 无文件（纯文本）→ 默认行为
+    if (isWriteLocked()) { e.preventDefault(); toast('当前处于写保护状态，已忽略图片/文件粘贴'); return; }
     const ae = document.activeElement;
     const inComposer = !!ae && ae.id === 'cmp-text';
     const inPin = !!ae && ae.id === 'pin-input';
@@ -3432,6 +3497,8 @@ function llmCfg() {
 }
 
 async function generateSummary(day, force = false) {
+  if (isWriteLocked()) { toast('当前处于写保护状态，未生成总结'); return; }
+  const draftAtStart = App._sumDrafts.get(day); // 记录生成前草稿快照，完成时不覆盖生成期间的手写改动
   const rerender = () => { if (App.view === 'digest' && App.digestDate === day) renderDigest(); };
   // 铁律：磁盘上已有该日的 md 文件时不访问 API（以文件为准回填内存）；
   // 仅手动「↻ 重新生成 / 立即生成 / 总结今天」（force）允许覆盖
@@ -3455,6 +3522,13 @@ async function generateSummary(day, force = false) {
   try { r = await window.api.llmSummarize({ prompt }); }
   catch (e) { r = { error: e.message || String(e) }; }
   if (r && r.text) {
+    if (isWriteLocked()) {
+      // LLM 等待期间进入写锁：绝不写 md、不改 sums、不动草稿与编辑态
+      App._sumState = null;
+      toast('当前处于写保护状态，AI 生成的总结未写入本地文件');
+      rerender();
+      return;
+    }
     // summary:write 失败时返回 false 而非抛异常，必须检查返回值，写盘失败不能当成已保存
     const ok = await window.api.summaryWrite(day, r.text).catch(() => false);
     if (ok === false) {
@@ -3464,8 +3538,13 @@ async function generateSummary(day, force = false) {
     }
     App.sums[day] = r.text;
     App._sumState = null;
-    App._sumDrafts.delete(day); // 新文已落盘展示，清掉该日旧草稿防止盖回新文
-    App._sumEdit = null; // 重新生成的内容直接展示，退出编辑态
+    if (App._sumDrafts.get(day) === draftAtStart) {
+      App._sumDrafts.delete(day); // 新文已落盘展示且草稿未变，清掉该日旧草稿防止盖回新文
+      if (App._sumEdit === day) App._sumEdit = null; // 仅退出该日编辑态，不动其他日期的 _sumEdit
+    } else {
+      // 生成期间草稿被修改/新增：保留新草稿与当前编辑态，让用户继续处理
+      toast('已生成新总结，编辑框里未保存的手写草稿已为你保留');
+    }
   } else {
     App._sumState = { day, status: 'error', msg: (r && r.error) || '调用失败' };
   }
@@ -3559,7 +3638,12 @@ async function openLLMPop(trigger) {
   pop.classList.remove('hidden');
   _llmAnchorTrigger = trigger || null;
   if (_llmKeyHandler) document.removeEventListener('keydown', _llmKeyHandler);
-  _llmKeyHandler = (e) => { if (e.key === 'Escape') closeLLMPop(); };
+  _llmKeyHandler = (e) => {
+    if (e.key !== 'Escape') return;
+    const cf = document.getElementById('confirm-ov');
+    if (cf && cf.classList.contains('show')) return; // 上层确认框打开时不抢关模型配置弹层
+    closeLLMPop();
+  };
   document.addEventListener('keydown', _llmKeyHandler);
   const firstInput = pop.querySelector('#llm-base');
   if (firstInput) firstInput.focus();
@@ -3670,10 +3754,20 @@ async function saveSumEdit(day) {
   if (!ta && !App._sumDrafts.has(key)) return;
   const text = (ta ? ta.value : App._sumDrafts.get(key) || '').replace(/\s+$/, ''); // 去尾部空白，保留内部换行
   if (!text.trim()) { toast('内容为空，未保存（想删除总结可直接删除对应 md 文件）'); return; }
+  if (isWriteLocked()) { toast('当前处于写保护状态，总结未保存（你的草稿已保留在编辑框中）'); return; }
+  // 比较 await 前后 _sumDrafts 同一数据源，精确捕捉 IPC 往返期间 input 监听写入的新草稿（不受 ta.value 程序化改动或去尾空白干扰）
+  const mapHadKeyBefore = App._sumDrafts.has(key);
+  const mapDraftBefore = App._sumDrafts.get(key);
   const ok = await window.api.summaryWrite(key, text).catch(() => false);
   if (ok === false) { toast('保存失败：无法写入 summaries 目录'); return; }
   App.sums[key] = text;
-  App._sumDrafts.delete(key); // 仅写盘成功后清草稿
+  const draftChanged = App._sumDrafts.has(key) !== mapHadKeyBefore || App._sumDrafts.get(key) !== mapDraftBefore;
+  if (draftChanged) {
+    renderDigest(); // 草稿优先分支会把新草稿回填到仍打开的 textarea
+    toast('已保存，编辑框中有新的未保存修改');
+    return;
+  }
+  App._sumDrafts.delete(key); // 仅写盘成功且等待期间未再输入时清草稿
   if (App._sumEdit === key || !App._sumEdit) App._sumEdit = null;
   renderDigest();
   toast('已保存到 ' + key + '.md');
@@ -4121,10 +4215,46 @@ async function loadDataFromDisk() {
 
 /* 启动阻断全屏遮罩：z-index 110 位于普通 UI 之上、#backup-ov(120) 与 #confirm-ov(150) 之下，
    保证「从备份恢复」及确认弹窗可在遮罩之上正常点击交互。 */
+let _dataBlockedTrapHandler = null; // 模块级单例：防止 enterDataBlocked 重入叠加 keydown 监听
+function onDataBlockedTrapKeydown(e) {
+  if (!e || e.key !== 'Tab') return; // 只处理 Tab，绝不碰 Escape（不影响 uiConfirm / 备份弹窗 L1 逻辑）
+  const ov = document.getElementById('data-blocked-ov');
+  if (!ov) return;
+  // 上层弹窗（确认框 / 备份中心 / 模型配置）打开时直接放行，由上层弹窗自行管理焦点与键盘
+  const cf = document.getElementById('confirm-ov');
+  if (cf && cf.classList && cf.classList.contains('show')) return;
+  const bk = document.getElementById('backup-ov');
+  if (bk && bk.classList && bk.classList.contains('show')) return;
+  const lp = document.getElementById('llm-pop');
+  if (lp && lp.classList && !lp.classList.contains('hidden')) return;
+  const btns = Array.from(ov.querySelectorAll('button')).filter((b) => !b.disabled);
+  if (!btns.length) return;
+  e.preventDefault();
+  const active = document.activeElement;
+  const idx = btns.indexOf(active);
+  if (idx === -1) { // 焦点在遮罩外：拉回遮罩内第一个（Shift+Tab 则最后一个）
+    const firstOrLast = e.shiftKey ? btns[btns.length - 1] : btns[0];
+    if (firstOrLast && firstOrLast.focus) firstOrLast.focus();
+    return;
+  }
+  const next = e.shiftKey
+    ? (idx === 0 ? btns[btns.length - 1] : btns[idx - 1])
+    : (idx === btns.length - 1 ? btns[0] : btns[idx + 1]);
+  if (next && next.focus) next.focus();
+}
+function ensureDataBlockedTrap() {
+  if (_dataBlockedTrapHandler || !document.addEventListener) return;
+  _dataBlockedTrapHandler = onDataBlockedTrapKeydown;
+  document.addEventListener('keydown', _dataBlockedTrapHandler, true);
+}
 function removeDataBlockedOverlay() {
   const ov = document.getElementById('data-blocked-ov');
   if (ov) {
     if (ov.remove) ov.remove(); else if (ov.parentNode) ov.parentNode.removeChild(ov);
+  }
+  if (_dataBlockedTrapHandler) {
+    if (document.removeEventListener) document.removeEventListener('keydown', _dataBlockedTrapHandler, true);
+    _dataBlockedTrapHandler = null;
   }
   const toastEl = document.getElementById('toast');
   if (toastEl && toastEl.style) toastEl.style.zIndex = '';
@@ -4203,6 +4333,11 @@ function enterDataBlocked(errObj) {
     </div>`;
   const toastEl = document.getElementById('toast');
   if (toastEl && toastEl.style) toastEl.style.zIndex = '160'; // 保证遮罩下 toast 反馈仍可见
+  ensureDataBlockedTrap();
+  if (fresh) { // 仅初次创建遮罩时聚焦第一个可用按钮；非 fresh 重绘不强抢焦点
+    const firstBtn = Array.from(ov.querySelectorAll('button')).filter((b) => !b.disabled)[0];
+    if (firstBtn && firstBtn.focus) firstBtn.focus();
+  }
 }
 
 /* 正常加载成功（含首次启动、迁移/知情修复成功、遮罩重读成功）后的统一初始化收尾 */

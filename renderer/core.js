@@ -516,18 +516,19 @@ const Core = (() => {
 
   // 解析单段文本中的 @token（去重、按首次出现顺序返回 token 字符串数组，不含 @）；
   // 排除邮箱域名：@ 紧邻 ASCII 邮箱本地部分字符（字母数字/._%+-）时不算提及，如 lihuaichao@huawei.com 中的 @huawei；
-  // 另检查 token 紧贴后缀是否为域名（如 张三@163.com / 中文@a.b.com 中的 张三@/中文@ 后紧跟 .163.com/.a.b.com），是则跳过；
-  // 中文紧邻（提醒@张三）或空白/标点后的 @ 仍正常识别。
+  // 另检查 ASCII token 紧贴后缀是否为域名（如 张三@163.com / 中文@a.b.com 中的 163/a 后紧跟 .com/.b.com），是则跳过；
+  // 中文人名 token 后的 .abc 等不当域名处理；中文紧邻（提醒@张三）或空白/标点后的 @ 仍正常识别。
   function parseMentions(text, opts) {
     const s = String(text ?? '');
     if (!s) return [];
     const re = new RegExp('(?<![A-Za-z0-9._%+-])' + escapeRe(mentionSymbol(opts)) + '([A-Za-z0-9_\\-\\u4e00-\\u9fff]+)', 'g');
-    const domainTailRe = /^\.(?:[A-Za-z0-9-]+\.)*[A-Za-z]{2,}\b/;
+    const asciiTokenRe = /^[A-Za-z0-9-]+$/;
+    const domainTailRe = /^\.(?:[A-Za-z0-9_-]+\.)*[A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*/;
     const seen = new Set(), out = [];
     let m;
     while ((m = re.exec(s))) {
       const matchEnd = m.index + m[0].length;
-      if (domainTailRe.test(s.slice(matchEnd))) continue;
+      if (asciiTokenRe.test(m[1]) && domainTailRe.test(s.slice(matchEnd))) continue;
       if (!seen.has(m[1])) { seen.add(m[1]); out.push(m[1]); }
     }
     return out;

@@ -14,6 +14,10 @@ const evCat = (ev) => Core.evCatOf(ev); // 兼容旧调用形态（传事件对�
 /* 事件可见性：分类开关 + 默认仅 user 事件（attr.echo 等回声需开审计开关） */
 const evShowable = (ev) => (ev.origin === 'user' || App.state.settings.tlEcho) && App.tlFilter[Core.evCatOf(ev)];
 
+/* 写冻结守卫：兼容未注入 isWriteLocked/toast 的纯 Node VM 沙箱 */
+function detailWriteLocked() { return typeof isWriteLocked === 'function' && isWriteLocked(); }
+function detailLockToast(msg) { if (typeof toast === 'function') toast(msg); }
+
 const Detail = {
   taskId: null,
   _noteDrafts: new Map(), // Map<evid, { taskId, text }>：备注编辑草稿（跨任务可并存）
@@ -399,11 +403,13 @@ function syncDetailTimelineLocal(node) {
   }
   for (const el of byId.values()) el.remove(); // 已隐藏/删除/不在可见集合中的旧节点
 
+  // 跳过模板换行产生的空白文本节点，只在元素节点间比较位置：否则已就位的 .ev 会被误判移位而 insertBefore 重插，导致内部输入框 blur 丢焦点
+  const nextEl = (n) => { let x = n; while (x && x.nodeType !== 1) x = x.nextSibling; return x || null; };
   // 原位对账：只有位置不对的节点才 insertBefore 移动，已就位的节点完全不被触碰
   let prev = null;
   for (let i = 0; i < desired.length; i++) {
     const el = desired[i];
-    const ref = prev ? prev.nextSibling : tl.firstChild;
+    const ref = prev ? nextEl(prev.nextSibling) : nextEl(tl.firstChild);
     if (el !== ref) tl.insertBefore(el, ref);
     el.classList.toggle('last', i === desired.length - 1);
     prev = el;
@@ -748,6 +754,7 @@ Detail.bind = function (taskId) {
         const ev = findEv(actEl.dataset.evid);
         if (!ev) return;
         const doDel = () => {
+          if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未删除该条记录'); return; }
           const isFile = ev.type === 'attachment.added' && ev.payload.stored_name && !ev.payload.gone;
           if (isFile) window.api.deleteAttachment(ev.payload.stored_name); // 附件文件一并删除（stored_name 全局唯一，无他处引用）
           App.state.eventLog = App.state.eventLog.filter((x) => x.id !== ev.id);
@@ -844,6 +851,7 @@ Detail.bind = function (taskId) {
     bfInput.value = ''; syncBfToggle(); ta.focus();
   };
   const publish = () => {
+    if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，备注未发布（输入内容已保留）'); return; }
     const t = get(); if (!t) return;
     const box = document.getElementById('cmp-text');
     const v = box ? box.value.trim() : '';
@@ -929,6 +937,7 @@ Detail.finishNoteEdit = function (task, doSave, evid) {
   const id = ta ? (ta.dataset.evid || evid) : evid;
   if (id) {
     if (doSave) {
+      if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，备注修改未保存'); return; }
       const ev = App.state.eventLog.find((x) => x.id === id);
       const draft = Detail._noteDrafts.get(id);
       const val = ta ? ta.value : (draft ? draft.text : '');
@@ -964,6 +973,7 @@ Detail.finishTimeEdit = function (task, doSave, evid) {
     : document.querySelector('#d-scroll .ev-time-input');
   const id = (inp && (inp.dataset.evid || evid)) || evid;
   if (doSave) {
+    if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，时间修改未保存'); return; }
     const ev = App.state.eventLog.find((x) => x.id === id);
     const draft = id ? Detail._timeDrafts.get(id) : null;
     const value = inp ? inp.value : (draft ? draft.value : '');
@@ -997,12 +1007,25 @@ Detail.pruneDraftsForTasks = function (idSet) {
 /* ---------- 上传附件 ---------- */
 Detail.uploadFiles = async function (taskId, fileList) {
   const t = getTask(taskId); if (!t || !fileList || !fileList.length) return;
-  let ok = 0, fail = 0, firstErr = '';
+  if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，附件未上传'); return; }
+  let ok = 0, fail = 0, firstErr = '', abortedDeleted = false, abortedLocked = false;
+  const taskGone = () => !getTask(taskId) || !App.index.has(taskId);
   for (const f of fileList) {
+    if (detailWriteLocked()) { abortedLocked = true; break; }
     try {
       const buf = await f.arrayBuffer();
+      if (taskGone()) { abortedDeleted = true; break; } // 写盘前守卫：任务已删，停止后续文件
+      if (detailWriteLocked()) { abortedLocked = true; break; }
       const meta = await window.api.saveAttachment(f.name || '剪贴板图片.png', f.type || 'application/octet-stream', buf);
-      logEvent('attachment.added', t.id, t.parentId || null, {
+      const goneAfterSave = taskGone(), lockedAfterSave = detailWriteLocked();
+      if (goneAfterSave || lockedAfterSave) {
+        // 写盘窗口内任务被删或开启写锁：回滚刚落盘的物理文件，不记 attachment.added 事件
+        try { await window.api.deleteAttachment(meta.storedName); } catch (_) { /* 回滚失败忽略，绝不产生 unhandledrejection */ }
+        if (goneAfterSave) abortedDeleted = true; else abortedLocked = true;
+        break;
+      }
+      const cur = getTask(taskId);
+      logEvent('attachment.added', cur.id, cur.parentId || null, {
         name: meta.name, stored_name: meta.storedName, mime: meta.mime, size: meta.size,
       });
       save();
@@ -1015,10 +1038,25 @@ Detail.uploadFiles = async function (taskId, fileList) {
       }
     }
   }
-  Detail.render(getTask(taskId)); refresh();
-  const ta = document.getElementById('cmp-text'); // 粘贴/选图后焦点回到输入框，便于连续操作
-  if (ta) ta.focus();
-  if (fail) {
+  refresh();
+  // 仅当用户仍停留在该上传任务详情时才局部同步时间轴；切走/已删时绝不 Detail.render 抢占或关闭别人的详情
+  const cur = getTask(taskId);
+  if (Detail.taskId === taskId && cur) {
+    syncDetailTimelineLocal(cur);
+    // 焦点保守规则：仅原焦点在 body 或 #cmp-text 本身时才放回 #cmp-text，绝不抢输入框/按钮/contenteditable 焦点；写锁中止时不抢遮罩/弹窗焦点
+    const ae = document.activeElement;
+    if (!abortedLocked && (!ae || ae === document.body || ae.id === 'cmp-text')) {
+      const ta = document.getElementById('cmp-text'); // 粘贴/选图后焦点回到输入框，便于连续操作
+      if (ta) ta.focus();
+    }
+  }
+  if (abortedDeleted) {
+    const extra = ok || fail ? `（已写入 ${ok} 个${fail ? `，${fail} 个失败` : ''}）` : '';
+    toast(`任务已删除，已停止上传剩余附件${extra}`);
+  } else if (abortedLocked) {
+    const extra = ok || fail ? `（此前已处理 ${ok} 个${fail ? `，${fail} 个失败` : ''}）` : '';
+    toast(`写保护已开启，已中止剩余附件上传${extra}`);
+  } else if (fail) {
     if (ok > 0) toast(`已添加 ${ok} 个节点产物，${fail} 个失败：${firstErr}`);
     else toast(`附件保存失败（${fail} 个）：${firstErr}`);
   } else {
