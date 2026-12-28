@@ -165,18 +165,24 @@ const Theme = {
     if (pop && !pop.classList.contains('hidden')) Theme.close();
     else Theme.open();
   },
+  /* 收口结束编辑：清空草稿与编辑态并恢复当前激活主题（幂等） */
+  _endEdit() {
+    Theme._draft = null;
+    Theme._dirty = null;
+    Theme._editing = null;
+    Theme.applyById(Theme.activeId());
+  },
+
   close() {
+    Theme._endEdit();
     const pop = document.getElementById('theme-pop');
-    if (pop) {
-      pop.classList.add('hidden');
-      if (Theme._editing) { Theme.applyById(Theme.activeId()); Theme._editing = null; } // 取消未保存的预览
-    }
+    if (pop) pop.classList.add('hidden');
   },
 
   open() {
     let pop = document.getElementById('theme-pop');
     if (!pop) { pop = document.createElement('div'); pop.id = 'theme-pop'; document.body.appendChild(pop); }
-    Theme._editing = null;
+    Theme._endEdit();
     Theme.renderMenu();
     pop.classList.remove('hidden');
   },
@@ -199,6 +205,7 @@ const Theme = {
       r.onclick = (e) => {
         if (e.target.closest('.th-op')) return;
         Theme.applyById(r.dataset.th); save();
+        Theme._endEdit();
         Theme.renderMenu();
       };
     });
@@ -211,7 +218,7 @@ const Theme = {
           if (!ok) return;
           App.state.settings.themes = Theme.customs().filter((x) => x.id !== id);
           if (Theme.activeId() === id) Theme.applyById('light');
-          save(); Theme._editing = null; Theme.renderMenu();
+          save(); Theme._endEdit(); Theme.renderMenu();
         });
       };
     });
@@ -220,13 +227,19 @@ const Theme = {
   /* 编辑器：existing 为 null 表示新建；改动实时预览，保存才落库 */
   edit(id) {
     const t = id ? Theme.byId(id) : null;
-    const keep = Theme._draft || {};
+    const base = (t && t.base) || 'light';
+    const bvars = Theme.baseVars(base);
     Theme._editing = t ? { id: t.id, name: t.name } : { id: null, name: '' };
     Theme._draft = {
-      base: t ? t.base : (keep.base || 'light'),
-      vars: Object.assign({}, t ? t.vars : (keep.vars || {})),
+      base,
+      vars: Object.assign({}, (t && t.vars) || {}),
     };
-    if (!t) Theme.apply({ base: Theme._draft.base, vars: Theme._draft.vars }); // 新建：以当前草稿预览
+    // 初始 dirty：已有主题中相对基底有差异的 EDITOR_KEYS；新建为空（只追踪本次会话改动）
+    Theme._dirty = new Set();
+    for (const [k] of EDITOR_KEYS) {
+      if (Theme._draft.vars[k] && Theme._draft.vars[k] !== bvars[k]) Theme._dirty.add(k);
+    }
+    if (!t) Theme.preview(); // 新建：以当前草稿预览
     const pop = document.getElementById('theme-pop');
     pop.innerHTML = `
       <div class="th-title">${t ? '编辑主题' : '新建主题'}</div>
@@ -239,7 +252,7 @@ const Theme = {
       </label>
       <div class="th-colors">
         ${EDITOR_KEYS.map(([k, label]) => `
-          <label class="th-c"><input type="color" data-ck="${k}" value="${Theme._draft.vars[k] || Theme.baseVars(Theme._draft.base)[k]}"><span>${label}</span></label>`).join('')}
+          <label class="th-c"><input type="color" data-ck="${k}" value="${Theme._draft.vars[k] || bvars[k]}"><span>${label}</span></label>`).join('')}
       </div>
       <div class="th-edit-bar">
         <button class="th-save" id="th-save">保存</button>
@@ -247,14 +260,27 @@ const Theme = {
       </div>`;
     pop.querySelector('#th-name').focus();
     pop.querySelector('#th-base').onchange = (e) => {
+      if (!Theme._draft) return;
       Theme._draft.base = e.target.value;
-      const nm = pop.querySelector('#th-name').value;
-      Theme.edit(id); // 换基底后刷新取色器默认值
-      const nname = document.getElementById('th-name');
-      if (nname) nname.value = nm;
+      // 只保留 dirty 键的显式覆盖，其余回落到新基底，避免旧基底 vars 遮蔽新基底
+      const dirty = Theme._dirty || new Set();
+      const nextVars = {};
+      for (const k of dirty) if (Theme._draft.vars[k]) nextVars[k] = Theme._draft.vars[k];
+      Theme._draft.vars = nextVars;
+      // 原位更新取色器，不重建弹层 DOM（保留名称输入等状态）
+      const nb = Theme.baseVars(Theme._draft.base);
+      pop.querySelectorAll('[data-ck]').forEach((inp) => {
+        inp.value = Theme._draft.vars[inp.dataset.ck] || nb[inp.dataset.ck];
+      });
+      Theme.preview();
     };
     pop.querySelectorAll('[data-ck]').forEach((inp) => {
-      inp.oninput = () => { Theme._draft.vars[inp.dataset.ck] = inp.value; Theme.preview(); };
+      inp.oninput = () => {
+        if (!Theme._draft) return;
+        Theme._draft.vars[inp.dataset.ck] = inp.value;
+        if (Theme._dirty) Theme._dirty.add(inp.dataset.ck);
+        Theme.preview();
+      };
     });
     pop.querySelector('#th-save').onclick = () => {
       const name = pop.querySelector('#th-name').value.trim();
@@ -270,10 +296,10 @@ const Theme = {
         App.state.settings.themes.push(nt);
         Theme.applyById(nt.id);
       }
-      save(); Theme._editing = null; Theme.renderMenu();
+      save(); Theme._endEdit(); Theme.renderMenu();
     };
-    pop.querySelector('#th-cancel').onclick = () => { Theme.applyById(Theme.activeId()); Theme._editing = null; Theme.renderMenu(); };
+    pop.querySelector('#th-cancel').onclick = () => { Theme._endEdit(); Theme.renderMenu(); };
   },
 
-  preview() { Theme.apply({ base: Theme._draft.base, vars: Theme._draft.vars }); },
+  preview() { if (Theme._draft) Theme.apply({ base: Theme._draft.base, vars: Theme._draft.vars }); },
 };

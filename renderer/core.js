@@ -354,15 +354,68 @@ const Core = (() => {
     return { status: node.status, waiting_on: node.status === 'waiting' ? (node.waiting_on || null) : null };
   }
 
-  /* 标题 / 截止日期折叠至 dayEnd（口径同 foldStatus：当日及之前取最后一次变更值；仅有更晚的事件时取首事件的 from 回填当时值） */
+  /* 标题 / 截止日期折叠至 dayEnd（口径同 foldStatus：当日及之前取最后一次变更值；仅有更晚的事件时取首事件的 from 回填当时值，
+     即使 from 为 null 也如实返回 null 表示当时为空；仅完全无事件时才用 fallback） */
   function foldHistoryAttr(eventLog, node, dayEnd, type, pickTo, pickFrom, fallback) {
-    const evs = eventLog
+    const evs = asArray(eventLog)
       .filter((e) => e.type === type && e.node_id === node.id)
       .sort((a, b) => tsOf(a) - tsOf(b));
     const upto = evs.filter((e) => tsOf(e) <= dayEnd);
     if (upto.length) return pickTo(upto[upto.length - 1]);
-    if (evs.length) { const v = pickFrom(evs[0]); if (v != null) return v; }
+    if (evs.length) return pickFrom(evs[0]);
     return fallback;
+  }
+
+  /* 历史删除判断上下文（M11a，供 buildDayStats / buildSnapshot / digestUnits 三处共用）：
+     参数 dayEnd 为毫秒时间戳（同三处 end = dayEndMs(day)；兼容 Date 对象或 ISO 时间串）。
+     基于 eventLog 截至 dayEnd 的 node.deleted 与事件历史 parent_id 链（不依赖当前树 parentId，被删子树已不在树上），
+     返回 {
+       dayEnd: number,                 // 归一化后的毫秒截止时刻
+       deletedIds: Set<string>,        // 截至当日末直接挂 node.deleted 的节点 ID 集合（不含仅祖先被删的后代）
+       deletedIdsSet: Set<string>,     // deletedIds 的别名
+       histInfo: Map<string, {title, parent_id}>, // 历史节点标题与父链
+       isDeletedByDayEnd(nodeId, parentId?): boolean, // 自身或任一历史祖先截至当日末已删即为 true（seen 防环，缺 created 历史时回退事件 parent_id）
+     } */
+  function buildDeletionContext(eventLog, dayEnd) {
+    let endMs;
+    if (typeof dayEnd === 'number') endMs = dayEnd;
+    else if (dayEnd instanceof Date) endMs = dayEnd.getTime();
+    else if (dayEnd != null && dayEnd !== '' && Number.isFinite(Number(dayEnd))) endMs = Number(dayEnd);
+    else endMs = Date.parse(dayEnd);
+
+    const logs = asArray(eventLog);
+    const histInfo = new Map(); // node_id -> { title, parent_id }
+    const deletedIds = new Set(); // 截至 dayEnd 已直接删除的根节点 ID
+    for (const e of logs) {
+      if (!e || !e.node_id) continue;
+      if (e.type === 'node.created' && !histInfo.has(e.node_id)) {
+        histInfo.set(e.node_id, { title: e.payload?.title || '', parent_id: e.parent_id || null });
+      } else if (e.type === 'node.renamed' && histInfo.has(e.node_id) && e.payload?.to) {
+        histInfo.get(e.node_id).title = e.payload.to;
+      } else if (e.type === 'node.deleted') {
+        if (tsOf(e) <= endMs) deletedIds.add(e.node_id);
+        const h = histInfo.get(e.node_id);
+        if (h) {
+          if (!h.parent_id) h.parent_id = e.parent_id || null;
+          if (e.payload?.title) h.title = e.payload.title;
+        } else histInfo.set(e.node_id, { title: e.payload?.title || '', parent_id: e.parent_id || null });
+      }
+    }
+    function isDeletedByDayEnd(nodeId, parentId) { // 自身或任一历史祖先在当日末前被删除即视为已删
+      const seen = new Set();
+      let cur = nodeId || null, first = true;
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (deletedIds.has(cur)) return true;
+        const h = histInfo.get(cur);
+        let next = h && h.parent_id ? h.parent_id : null;
+        if (!next && first) next = parentId || null; // 缺 node.created 历史时回退事件自带 parent_id
+        first = false;
+        cur = next;
+      }
+      return false;
+    }
+    return { dayEnd: endMs, deletedIds, deletedIdsSet: deletedIds, histInfo, isDeletedByDayEnd };
   }
 
   /* 非叶节点派生状态（spec 2.2，仅用于快照/统计/聚合展示，不改三视图行渲染）：
@@ -391,8 +444,29 @@ const Core = (() => {
     // 先匹配非空白、非中英文括号与 CJK 句读的连续序列，再用 cleanUrlTail 剔除紧贴尾部的 ASCII 标点
     return new RegExp(escapeRe(mark) + '(https?:\\/\\/[^\\s<>"\'（）【】《》「」『』〔〕：，。；、！？…]+)', 'g');
   }
-  const TRAIL_PUNCT_RE = /[.,;:!?)\]}>»"']+$/;
-  const cleanUrlTail = (raw) => String(raw || '').replace(TRAIL_PUNCT_RE, '');
+  const TRAIL_PUNCT_SET = new Set([...'.,;:!?>»"\'']);
+  const MATCHING_OPEN = { ')': '(', ']': '[', '}': '{' };
+  // 从右往左剥尾部标点：普通尾标点照剥；遇 )/]/} 仅当剩余串中对应右括号净余额 > 0（存在未配对右括号）才剥，否则停止
+  function cleanUrlTail(raw) {
+    const s = String(raw || '');
+    let end = s.length;
+    while (end > 0) {
+      const ch = s[end - 1];
+      if (MATCHING_OPEN[ch]) {
+        const open = MATCHING_OPEN[ch];
+        let balance = 0;
+        for (let i = 0; i < end; i++) {
+          if (s[i] === open) balance--;
+          else if (s[i] === ch) balance++;
+        }
+        if (balance > 0) { end--; continue; }
+        break;
+      }
+      if (TRAIL_PUNCT_SET.has(ch)) { end--; continue; }
+      break;
+    }
+    return s.slice(0, end);
+  }
 
   // URL 归一化键：比较时忽略协议头（http/https）、host 大小写与末尾斜杠
   function normalizeRefKey(url) {
@@ -442,14 +516,20 @@ const Core = (() => {
 
   // 解析单段文本中的 @token（去重、按首次出现顺序返回 token 字符串数组，不含 @）；
   // 排除邮箱域名：@ 紧邻 ASCII 邮箱本地部分字符（字母数字/._%+-）时不算提及，如 lihuaichao@huawei.com 中的 @huawei；
+  // 另检查 token 紧贴后缀是否为域名（如 张三@163.com / 中文@a.b.com 中的 张三@/中文@ 后紧跟 .163.com/.a.b.com），是则跳过；
   // 中文紧邻（提醒@张三）或空白/标点后的 @ 仍正常识别。
   function parseMentions(text, opts) {
     const s = String(text ?? '');
     if (!s) return [];
     const re = new RegExp('(?<![A-Za-z0-9._%+-])' + escapeRe(mentionSymbol(opts)) + '([A-Za-z0-9_\\-\\u4e00-\\u9fff]+)', 'g');
+    const domainTailRe = /^\.(?:[A-Za-z0-9-]+\.)*[A-Za-z]{2,}\b/;
     const seen = new Set(), out = [];
     let m;
-    while ((m = re.exec(s))) { if (!seen.has(m[1])) { seen.add(m[1]); out.push(m[1]); } }
+    while ((m = re.exec(s))) {
+      const matchEnd = m.index + m[0].length;
+      if (domainTailRe.test(s.slice(matchEnd))) continue;
+      if (!seen.has(m[1])) { seen.add(m[1]); out.push(m[1]); }
+    }
     return out;
   }
 
@@ -683,14 +763,13 @@ const Core = (() => {
 
   /* ---------- 语义统计（R6）：各计数与事件对拍 ---------- */
   function buildDayStats(eventLog, roots, day) {
+    const logs = asArray(eventLog);
     const end = dayEndMs(day);
-    const evs = dayUserEvents(eventLog, day);
+    const evs = dayUserEvents(logs, day);
     const idx = buildIndex(roots);
-    /* 与快照同口径：截至当日末已删除的节点不进快照，其残留备注/状态也不计入语义统计 */
-    const deletedIds = new Set(eventLog
-      .filter((e) => e.type === 'node.deleted' && tsOf(e) <= end)
-      .map((e) => e.node_id));
-    const cntEvs = evs.filter((e) => !deletedIds.has(e.node_id) && e.type !== 'node.deleted');
+    /* 与快照/动态同口径：截至当日末已删除（含祖先已删）的节点不进快照，其残留备注/状态也不计入语义统计 */
+    const delCtx = buildDeletionContext(logs, end);
+    const cntEvs = evs.filter((e) => !delCtx.isDeletedByDayEnd(e.node_id, e.parent_id) && e.type !== 'node.deleted');
     const newProjects = cntEvs.filter((e) => e.type === 'node.created' && !e.parent_id).length;
     const advancedIds = new Set(cntEvs
       .filter((e) => e.type === 'note.added' || e.type === 'attachment.added' || e.type === 'status.changed')
@@ -700,13 +779,13 @@ const Core = (() => {
     const doneIds = new Set();
     for (const id of new Set(cntEvs.filter((e) => e.type === 'status.changed' && e.payload.to === 'done').map((e) => e.node_id))) {
       const ent = idx.get(id);
-      if (foldStatus(eventLog, ent ? ent.node : { id }, end).status === 'done') doneIds.add(id);
+      if (foldStatus(logs, ent ? ent.node : { id }, end).status === 'done') doneIds.add(id);
     }
     /* 等待外部：当日有动态且末态（折叠至当日结束）为 waiting 的节点 */
     const waitingIds = new Set();
     for (const id of new Set(cntEvs.map((e) => e.node_id))) {
       const ent = idx.get(id);
-      if (foldStatus(eventLog, ent ? ent.node : { id }, end).status === 'waiting') waitingIds.add(id);
+      if (foldStatus(logs, ent ? ent.node : { id }, end).status === 'waiting') waitingIds.add(id);
     }
     const times = evs.map(tsOf).sort((a, b) => a - b);
     return {
@@ -719,7 +798,7 @@ const Core = (() => {
 
   /* ---------- 当日快照（§4：总结唯一输入）---------- */
   function buildSnapshot(data, day) {
-    const eventLog = data.eventLog || [];
+    const eventLog = asArray(data.eventLog);
     const end = dayEndMs(day);
     const idx = buildIndex(data.roots);
     const dayEvents = dayUserEvents(eventLog, day);
@@ -728,15 +807,14 @@ const Core = (() => {
       if (!evsByNode.has(e.node_id)) evsByNode.set(e.node_id, []);
       evsByNode.get(e.node_id).push(e);
     }
-    /* 删除以删除为界：node.deleted 当日及之前发生的节点不再进入快照 */
-    const deletedIds = new Set(eventLog
-      .filter((e) => e.type === 'node.deleted' && tsOf(e) <= end)
-      .map((e) => e.node_id));
+    /* 删除以删除为界：截至当日末已删除（含祖先已删）的节点不再进入快照 */
+    const delCtx = buildDeletionContext(eventLog, end);
 
-    /* 立项合并（仅展示层）：顶层 node.created 后窗口内的直接子级创建 → planned_subitems */
+    /* 立项合并（仅展示层）：顶层 node.created 后窗口内的直接子级创建 → planned_subitems（过滤截至当日末已删的子/父） */
     const plannedOf = new Map(); // parent id → [子 node.created 事件]
     for (const e of dayEvents) {
       if (e.type !== 'node.created' || !e.parent_id) continue;
+      if (delCtx.isDeletedByDayEnd(e.node_id, e.parent_id) || delCtx.isDeletedByDayEnd(e.parent_id)) continue;
       const parentCreates = dayEvents.filter((e2) => e2.type === 'node.created' && e2.node_id === e.parent_id && !e2.parent_id);
       const pc = parentCreates.find((e2) => { const dt = tsOf(e) - tsOf(e2); return dt >= 0 && dt <= CONFIG.PROJECT_WINDOW_MS; });
       if (pc) {
@@ -760,15 +838,17 @@ const Core = (() => {
     function buildNode(id, ancestors) {
       const ent = idx.get(id);
       if (!ent || (ancestors && ancestors.has(id))) return null;
+      if (delCtx.isDeletedByDayEnd(id, ent.parent ? ent.parent.id : null)) return null;
       const nextAnc = new Set(ancestors || []); nextAnc.add(id);
       const n = ent.node;
       const own = (evsByNode.get(id) || []).filter((e) => e.type !== 'node.deleted');
       const folded = foldStatus(eventLog, n, end);
-      const foldedTitle = foldHistoryAttr(eventLog, n, end, 'node.renamed', (e) => e.payload.to, (e) => e.payload.from, n.title) || n.title;
-      const foldedDue = foldHistoryAttr(eventLog, n, end, 'due.changed', (e) => e.payload.to || null, (e) => e.payload.from || null, n.due_at || null);
+      const foldedTitle = foldHistoryAttr(eventLog, n, end, 'node.renamed', (e) => e.payload.to, (e) => e.payload.from, n.title) ?? n.title;
+      const foldedDue = foldHistoryAttr(eventLog, n, end, 'due.changed', (e) => e.payload.to ?? null, (e) => e.payload.from ?? null, n.due_at ?? null) ?? null;
       const item = { title: foldedTitle, status: folded.status, refs: [] };
       if (folded.status === 'waiting' && folded.waiting_on) item.waiting_on = folded.waiting_on;
-      if (foldedDue) item.due_at = foldedDue;
+      if (foldedDue !== null) item.due_at = foldedDue;
+      else if (eventLog.some((e) => e.type === 'due.changed' && e.node_id === id)) item.due_at = null;
       if (createdToday(id)) item.created_today = true;
       const noteEvs = own.filter((e) => e.type === 'note.added').sort((a, b) => tsOf(a) - tsOf(b));
       const noteTexts = noteEvs.map((e) => e.payload.text || '');
@@ -788,7 +868,7 @@ const Core = (() => {
       if (planned.length) item.planned_subitems = planned.map((e) => e.payload.title);
       const kids = [];
       for (const c of asArray(n.children)) {
-        if (!c || deletedIds.has(c.id) || plannedHidden.has(c.id)) continue;
+        if (!c || delCtx.isDeletedByDayEnd(c.id, n.id) || plannedHidden.has(c.id)) continue;
         const ci = buildNode(c.id, nextAnc);
         if (ci) kids.push(ci);
       }
@@ -797,15 +877,17 @@ const Core = (() => {
       return item;
     }
 
-    function subtreeHasDay(n, seen) {
+    function subtreeHasDay(n, seen, parentId) {
       if (!n || typeof n !== 'object' || (seen && seen.has(n))) return false;
+      if (delCtx.isDeletedByDayEnd(n.id, parentId || n.parentId || null)) return false; // 已删子树整棵不计入当日动态
       const next = new Set(seen || []); next.add(n);
-      if (!deletedIds.has(n.id) && (evsByNode.get(n.id) || []).some((e) => e.type !== 'node.deleted')) return true;
-      return asArray(n.children).some((c) => subtreeHasDay(c, next));
+      if ((evsByNode.get(n.id) || []).some((e) => e.type !== 'node.deleted')) return true;
+      return asArray(n.children).some((c) => subtreeHasDay(c, next, n.id));
     }
 
     const items = [];
     for (const r of asArray(data.roots)) {
+      if (!r || delCtx.isDeletedByDayEnd(r.id, r.parentId || null)) continue;
       if (!subtreeHasDay(r)) continue;
       const it = buildNode(r.id);
       if (it) items.push(it);
@@ -863,54 +945,29 @@ const Core = (() => {
   /* ---------- 动态视图语义单元（立项合并展示，事件仍逐条落库 N4）---------- */
   function digestUnits(data, day) {
     const idx = buildIndex(data.roots);
-    const evs = dayUserEvents(data.eventLog || [], day).slice().sort((a, b) => tsOf(a) - tsOf(b));
-    /* 立项合并：与快照同一口径 */
+    const eventLog = asArray(data.eventLog);
+    const evs = dayUserEvents(eventLog, day).slice().sort((a, b) => tsOf(a) - tsOf(b));
+    /* 已删除节点的历史信息（标题/父链）：供次日才删除的节点保留当日正常历史标题/归属；
+       当日末前已删除的节点（含被删子树根的后代）生前事件不进动态流，只保留 node.deleted 删除留痕 */
+    const dayEnd = dayEndMs(day);
+    const delCtx = buildDeletionContext(eventLog, dayEnd);
+    const { histInfo, deletedIds } = delCtx;
+    const isDeletedByDayEnd = delCtx.isDeletedByDayEnd;
+
+    /* 立项合并：与快照同一口径（过滤截至当日末已删的子/父） */
     const consumed = new Set();
     const plannedByParent = new Map();
     for (const e of evs) {
       if (e.type !== 'node.created' || !e.parent_id) continue;
+      if (isDeletedByDayEnd(e.node_id, e.parent_id) || isDeletedByDayEnd(e.parent_id)) continue;
       const dt = (e2) => tsOf(e) - tsOf(e2);
       const pc = evs.find((e2) => e2.type === 'node.created' && e2.node_id === e.parent_id && !e2.parent_id
-        && dt(e2) >= 0 && dt(e2) <= CONFIG.PROJECT_WINDOW_MS);
+        && dt(e2) >= 0 && dt(e2) <= CONFIG.PROJECT_WINDOW_MS && !isDeletedByDayEnd(e2.node_id));
       if (pc) {
         if (!plannedByParent.has(pc.node_id)) plannedByParent.set(pc.node_id, []);
         plannedByParent.get(pc.node_id).push(e);
         consumed.add(e.id);
       }
-    }
-    /* 已删除节点的历史信息（标题/父链）：供次日才删除的节点保留当日正常历史标题/归属；
-       当日末前已删除的节点（含被删子树根的后代）生前事件不进动态流，只保留 node.deleted 删除留痕 */
-    const dayEnd = dayEndMs(day);
-    const histInfo = new Map(); // node_id -> { title, parent_id }
-    const deletedIds = new Set(); // 截至当日末已删除的根节点 ID（与 buildDayStats / buildSnapshot 同口径）
-    for (const e of data.eventLog || []) {
-      if (!e.node_id) continue;
-      if (e.type === 'node.created' && !histInfo.has(e.node_id)) {
-        histInfo.set(e.node_id, { title: e.payload.title || '', parent_id: e.parent_id || null });
-      } else if (e.type === 'node.renamed' && histInfo.has(e.node_id) && e.payload.to) {
-        histInfo.get(e.node_id).title = e.payload.to;
-      } else if (e.type === 'node.deleted') {
-        if (tsOf(e) <= dayEnd) deletedIds.add(e.node_id);
-        const h = histInfo.get(e.node_id);
-        if (h) {
-          if (!h.parent_id) h.parent_id = e.parent_id || null;
-          if (e.payload.title) h.title = e.payload.title;
-        } else histInfo.set(e.node_id, { title: e.payload.title || '', parent_id: e.parent_id || null });
-      }
-    }
-    function isDeletedByDayEnd(nodeId, parentId) { // 自身或任一历史祖先在当日末前被删除即视为已删
-      const seen = new Set();
-      let cur = nodeId || null, first = true;
-      while (cur && !seen.has(cur)) {
-        seen.add(cur);
-        if (deletedIds.has(cur)) return true;
-        const h = histInfo.get(cur);
-        let next = h && h.parent_id ? h.parent_id : null;
-        if (!next && first) next = parentId || null; // 缺 node.created 历史时回退事件自带 parent_id
-        first = false;
-        cur = next;
-      }
-      return false;
     }
     /* 沿历史父链向上找：优先找仍在树上的最近祖先（归该祖先列）；整棵主项已删则归最顶层被删主根的 ghost 列 */
     function locateGhost(parentId) {
@@ -978,7 +1035,7 @@ const Core = (() => {
   return {
     CONFIG, STATUSES, isTerminal,
     pad2, dayStrOf, dayOf, tsOf, isoFromMs, isoNow: () => isoFromMs(Date.now()), hhmmOf, dayEndMs, unesc, uid,
-    evCatOf, evLabel, migrateData, buildIndex, foldStatus, foldHistoryAttr, deriveStatus,
+    evCatOf, evLabel, migrateData, buildIndex, foldStatus, foldHistoryAttr, buildDeletionContext, deriveStatus,
     dayUserEvents, buildDayStats, statsLine, buildSnapshot, fitSnapshotJson, digestUnits,
     parseRefs, parseMentions, collectNodeRefs, collectMentions, shortNamesForRefs, linkShortName, normalizeRefKey,
     collectRefIndex, collectMentionIndex, buildEntityGraph,

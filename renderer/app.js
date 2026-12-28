@@ -15,12 +15,13 @@ const App = {
   _sumTried: new Set(),        // 已自动尝试过生成的日期（防失败重试风暴）
   _sumFold: false,             // 总结悬浮框是否收起
   _sumEdit: null,              // 正在手动编辑总结的日期（null = 非编辑态）
+  _sumDrafts: new Map(),       // 动态手动总结草稿 Map<day, text>，按日缓存，保存成功/重新生成才清对应键
   _todayMark: null,            // 跨天检测
   tagFilter: { today: null, active: null, archived: null }, // 各视图的标签筛选（null = 全部；与折叠状态一样互相独立、仅内存不落盘）
   addingChild: null,            // 正在为其创建分项的节点 id
   dragId: null,
   tlFilter: { sub: true, status: true, file: true, attr: true, note: true },
-  _cmpDraft: null,              // 时间轴输入框草稿 {id, text}
+  _composerDrafts: new Map(),  // 时间轴输入框草稿 Map<taskId, { text, backfillAt, open? }>（detail.js 读写）
   _saveTimer: null,
   _dataBlocked: false,          // 启动/重读数据门禁未通过时为 true：冻结一切渲染端落盘
 };
@@ -656,6 +657,7 @@ function deleteNode(id) {
   // 事件本体按 spec 保留在日志中（payload.gone 标记文件已随节点删除）
   const ids = new Set();
   (function collect(n) { ids.add(n.id); (n.children || []).forEach(collect); })(e.node);
+  if (typeof Detail !== 'undefined' && typeof Detail.pruneDraftsForTasks === 'function') Detail.pruneDraftsForTasks(ids);
   const desc = countDesc(e.node);
   App.state.eventLog.forEach((ev) => {
     if (ev.type === 'attachment.added' && ids.has(ev.node_id) && ev.payload.stored_name && !ev.payload.gone) {
@@ -687,10 +689,9 @@ function todayAdd(id) {
   if (n.status === 'done' && !doneToday(n)) { toast('已完成的事项不会显示在今日视图'); return; }
   if (n.status === 'dropped' && !abortedToday(n)) { toast('已放弃的事项不会显示在今日视图'); return; }
   if (inTodaySet(n)) { toast('已在今日事项中'); return; }
-  // 清除自身及祖先链上的“今日不做”标记，使整条路径恢复显示
+  // 只标记自身当日显式加入（todayPin 豁免祖先“今日不做”，不清祖先 skip、不连带拉回兄弟，隔天自动失效）
   n.todaySkip = false;
-  let e = App.index.get(id);
-  while (e && e.parent) { e.parent.todaySkip = false; e = App.index.get(e.parent.id); }
+  n.todayPin = todayStr();
   save(); refresh();
   toast('已加入今日事项');
 }
@@ -760,11 +761,13 @@ function todaySearchMatch(n) {
 }
 /* ---------- 今日视图：默认所有未完成事项，可用「今日不做」移出 ---------- */
 function computeTodayFlags() {
-  App._todayAncSkip = new Map(); // id -> 祖先链上是否有“今日不做”标记
+  App._todayAncSkip = new Map(); // id -> 今日不做有效判定（自身或祖先 skip，且未被自身当日 pin 豁免）
   function walk(n, ancSkip) {
-    const s = ancSkip || n.todaySkip === todayStr();
+    const ownSkip = n.todaySkip === todayStr();
+    const s = ownSkip || (ancSkip && n.todayPin !== todayStr());
     App._todayAncSkip.set(n.id, s);
-    for (const c of n.children) walk(c, s);
+    // 祖先 skip 链不因中间节点的 pin 而中断：todayPin 只豁免自身，子项需各自 pin，兄弟也不受影响
+    for (const c of n.children) walk(c, ancSkip || ownSkip);
   }
   for (const r of App.state.roots) walk(r, false);
 }
@@ -777,7 +780,7 @@ function abortedToday(n) {
 }
 /* 属于今日集合：未归档、未完成未放弃（或当日完成/当日放弃）、自身及祖先今天均未“今日不做” */
 function inTodaySet(n) {
-  return !n.archived && n.todaySkip !== todayStr() && !App._todayAncSkip.get(n.id)
+  return !isInArchivedTree(n) && n.todaySkip !== todayStr() && !(App._todayAncSkip && App._todayAncSkip.get(n.id))
     && (n.status === 'todo' || n.status === 'doing' || n.status === 'waiting' || doneToday(n) || abortedToday(n));
 }
 /* 是否渲染：自身或子孙在今日集合（已完成父项作为上下文展示） */
@@ -846,7 +849,7 @@ function dueBadge(n) {
 
 function rowHtml(n, level) {
   const kids = visibleKids(n);
-  const collapsed = App.collapsed[App.view].has(n.id);
+  const collapsed = App.collapsed[App.view].has(n.id) && noFilter() && !viewTag();
   const doneKids = n.children.filter((k) => k.status === 'done').length;
   const activeKids = n.children.filter((k) => k.status !== 'dropped').length; // 已放弃 = 无需完成，不计入进度分母
   const dropKids = n.children.length - activeKids;
@@ -924,15 +927,23 @@ function viewTagNodes() {
 }
 /* mode: 'bar' = 归档独立标签栏（带「🏷 标签」字样与「全部」按钮）；
    'inline' = 今日/进行中并入分组标题行（与「今日相关/进行中 · N」同行，无标签字样） */
+function collectTagNames(nodes) {
+  const names = new Set();
+  const collect = (n) => { for (const t of n.tags || []) names.add(t); (n.children || []).forEach(collect); };
+  nodes.forEach(collect); // 分项打的标签也收入（与筛选的子树口径一致）
+  return names;
+}
+/* 标签筛选前置归一化：当前选中的标签已不在可选集合中时清掉失效筛选（替代 tagBarHtml 渲染期写状态） */
+function normalizeTagFilter() {
+  if (!(App.view in App.tagFilter)) return;
+  const cur = App.tagFilter[App.view];
+  if (cur && !collectTagNames(viewTagNodes()).has(cur)) App.tagFilter[App.view] = null;
+}
 function tagBarHtml(mode) {
   if (!(App.view in App.tagFilter)) return ''; // 动态视图无标签筛选栏
   const nodes = viewTagNodes();
-  const names = new Set();
-  const collect = (n) => { for (const t of n.tags || []) names.add(t); n.children.forEach(collect); };
-  nodes.forEach(collect); // 分项打的标签也收入（与筛选的子树口径一致）
-  // 当前选中的标签已不在可选集合中（最后一个带该标签的事项被删/改标）→ 立即清掉失效筛选，避免列表隐形卡死
-  let cur = viewTag();
-  if (cur && !names.has(cur)) { App.tagFilter[App.view] = null; cur = null; }
+  const names = collectTagNames(nodes);
+  const cur = viewTag();
   if (!names.size) return '';
   const entries = [...names].map((t) => [t, nodes.filter((n) => subtreeHasTag(n, t)).length])
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
@@ -943,6 +954,7 @@ function tagBarHtml(mode) {
 }
 
 function renderList() {
+  normalizeTagFilter();
   const box = document.getElementById('task-list');
   if (App.view === 'entity') {
     // 图谱 Tab 已运行时只做数据增量刷新：避免详情面板收起/标题编辑触发的 renderList 销毁画布、丢失视角与选中状态
@@ -997,7 +1009,7 @@ function renderSidebar() {
   const today = todayStr();
   const act = [];
   (function walk(list) {
-    for (const n of list) { if (!n.archived) act.push(n); walk(n.children); }
+    for (const n of list) { if (n.archived) continue; act.push(n); walk(n.children); }
   })(App.state.roots);
   const overdue = act.filter((n) => n.due_at && n.due_at < today && !Core.isTerminal(n.status)).length;
   const roots = App.state.roots.filter((r) => !r.archived).length;
@@ -3073,8 +3085,9 @@ function bindPinboard() {
     if (e.target.id === 'pin-input') { App._pinDraft = e.target.value; pinAutoGrow(e.target); }
   });
   wrap.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.target.id !== 'pin-input') return;
-    // Shift+Enter 换行（多行便签）；输入法选词回车（isComposing）不误触发保存
+    // Shift+Enter 换行（多行便签）；输入法选词回车（isComposing / keyCode 229）不误触发保存
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       const v = e.target.value.trim();
@@ -3127,6 +3140,7 @@ function bindPinboard() {
     };
     inp.addEventListener('input', () => pinAutoGrow(inp));
     inp.addEventListener('keydown', (ev2) => {
+      if (ev2.isComposing || ev2.keyCode === 229) return;
       if (ev2.key === 'Enter' && !ev2.shiftKey && !ev2.isComposing) { ev2.preventDefault(); done(true); }
       else if (ev2.key === 'Escape') { ev2.preventDefault(); done(false); }
     });
@@ -3346,7 +3360,7 @@ function renderDigest() {
     </div></div>
     <div class="dg-sum-spacer"></div>`;
   const wrap = document.getElementById('dg-sum-wrap');
-  wrap.innerHTML = summaryBoxHtml(all.length > 0);
+  wrap.innerHTML = summaryBoxHtml(dayEvents(App.digestDate).length > 0); // 总结框按未过滤的当日事件显隐，不受搜索/分类筛选清空影响
   wrap.classList.toggle('hidden', !wrap.innerHTML); // 无动态的日子不显示悬浮框
   const llmPop = document.getElementById('llm-pop');
   if (llmPop && !llmPop.classList.contains('hidden')) positionLLMPop(llmPop, null); // 重绘后把弹层重新贴回最新的 ⚙ 按钮（按钮消失则收起）
@@ -3450,6 +3464,7 @@ async function generateSummary(day, force = false) {
     }
     App.sums[day] = r.text;
     App._sumState = null;
+    App._sumDrafts.delete(day); // 新文已落盘展示，清掉该日旧草稿防止盖回新文
     App._sumEdit = null; // 重新生成的内容直接展示，退出编辑态
   } else {
     App._sumState = { day, status: 'error', msg: (r && r.error) || '调用失败' };
@@ -3477,8 +3492,9 @@ function summaryBoxHtml(hasEvents) {
   let body = '';
   if (!App._sumFold) {
     if (App._sumEdit === day && sum != null) {
+      const draft = App._sumDrafts.has(day) ? App._sumDrafts.get(day) : sum; // 草稿优先（含用户清空的 ''）
       body = `<div class="dg-sum-edit">
-        <textarea class="dg-sum-ta" spellcheck="false">${esc(sum)}</textarea>
+        <textarea class="dg-sum-ta" data-day="${esc(day)}" spellcheck="false">${esc(draft)}</textarea>
         <div class="dg-sum-ebar">
           <span class="dg-sum-hint">Ctrl+Enter 保存 · Esc 取消</span>
           <button class="dg-sum-btn" data-sum="edit-cancel">取消</button>
@@ -3650,15 +3666,17 @@ function positionLLMPop(pop, trigger) {
 /* 保存手动编辑的总结：写回 md 文件（文件为准），再更新内存并退出编辑态 */
 async function saveSumEdit(day) {
   const ta = document.querySelector('#dg-sum-wrap .dg-sum-ta');
-  if (!ta) return;
-  const text = ta.value.replace(/\s+$/, ''); // 去尾部空白，保留内部换行
+  const key = (ta && ta.dataset.day) || App._sumEdit || day; // 以当前编辑框所属 day 为准，防切日串写
+  if (!ta && !App._sumDrafts.has(key)) return;
+  const text = (ta ? ta.value : App._sumDrafts.get(key) || '').replace(/\s+$/, ''); // 去尾部空白，保留内部换行
   if (!text.trim()) { toast('内容为空，未保存（想删除总结可直接删除对应 md 文件）'); return; }
-  const ok = await window.api.summaryWrite(day, text).catch(() => false);
+  const ok = await window.api.summaryWrite(key, text).catch(() => false);
   if (ok === false) { toast('保存失败：无法写入 summaries 目录'); return; }
-  App.sums[day] = text;
-  App._sumEdit = null;
+  App.sums[key] = text;
+  App._sumDrafts.delete(key); // 仅写盘成功后清草稿
+  if (App._sumEdit === key || !App._sumEdit) App._sumEdit = null;
   renderDigest();
-  toast('已保存到 ' + day + '.md');
+  toast('已保存到 ' + key + '.md');
 }
 
 function bindDigest() {
@@ -3677,13 +3695,20 @@ function bindDigest() {
     }
     else if (a === 'file') window.api.summaryReveal(App.digestDate).catch(() => {});
     else if (a === 'edit') { App._sumEdit = App.digestDate; renderDigest(); setTimeout(() => { const ta = document.querySelector('#dg-sum-wrap .dg-sum-ta'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }); }
-    else if (a === 'edit-save') saveSumEdit(App.digestDate);
-    else if (a === 'edit-cancel') { App._sumEdit = null; renderDigest(); }
+    else if (a === 'edit-save') saveSumEdit(App._sumEdit || App.digestDate);
+    else if (a === 'edit-cancel') { App._sumEdit = null; renderDigest(); } // 草稿留在 _sumDrafts，再点编辑可恢复
+  });
+  // 手动总结输入：按 textarea.dataset.day 写草稿，不用可变的 App.digestDate
+  document.getElementById('dg-sum-wrap').addEventListener('input', (e) => {
+    if (!e.target || !e.target.classList || !e.target.classList.contains('dg-sum-ta')) return;
+    const day = e.target.dataset ? e.target.dataset.day : null;
+    if (day) App._sumDrafts.set(day, e.target.value);
   });
   // 编辑态键盘：Ctrl+Enter 保存，Esc 取消
   document.getElementById('dg-sum-wrap').addEventListener('keydown', (e) => {
     if (!e.target.closest || !e.target.closest('.dg-sum-ta')) return;
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveSumEdit(App.digestDate); }
+    if (e.isComposing || e.keyCode === 229) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveSumEdit(App._sumEdit || App.digestDate); }
     else if (e.key === 'Escape') { e.preventDefault(); App._sumEdit = null; renderDigest(); }
   });
   document.addEventListener('click', (e) => { // 配置弹层外部点击关闭
@@ -3705,10 +3730,12 @@ function bindDigest() {
     const nav = e.target.closest('[data-dg]');
     if (nav) {
       const a = nav.dataset.dg, today = todayStr();
+      const prevDay = App.digestDate;
       if (a === 'prev') App.digestDate = shiftDay(App.digestDate, -1);
       else if (a === 'next') { const n = shiftDay(App.digestDate, 1); if (n <= today) App.digestDate = n; }
       else if (a === 'today') App.digestDate = today;
       else if (a === 'yesterday') App.digestDate = shiftDay(today, -1);
+      if (App.digestDate !== prevDay) App._sumEdit = null; // 切日退出编辑态，草稿按日留在 Map
       renderDigest(); renderSidebar();
       return;
     }
@@ -3717,7 +3744,9 @@ function bindDigest() {
   });
   list.addEventListener('change', (e) => {
     if (e.target.id === 'dg-date' && App.view === 'digest') {
+      const prevDay = App.digestDate;
       App.digestDate = e.target.value || todayStr();
+      if (App.digestDate !== prevDay) App._sumEdit = null;
       renderDigest(); renderSidebar();
     }
   });

@@ -14,7 +14,12 @@ const evCat = (ev) => Core.evCatOf(ev); // 兼容旧调用形态（传事件对�
 /* 事件可见性：分类开关 + 默认仅 user 事件（attr.echo 等回声需开审计开关） */
 const evShowable = (ev) => (ev.origin === 'user' || App.state.settings.tlEcho) && App.tlFilter[Core.evCatOf(ev)];
 
-const Detail = { taskId: null, _backfill: { open: false, value: '' } };
+const Detail = {
+  taskId: null,
+  _noteDrafts: new Map(), // Map<evid, { taskId, text }>：备注编辑草稿（跨任务可并存）
+  _timeDrafts: new Map(), // Map<evid, { taskId, value }>：改时草稿（value 为 datetime-local 串）
+  _tagDrafts: new Map(),  // Map<taskId, string>：#d-tag-add 未提交标签草稿
+};
 
 /* ---------- R3 时间工具（datetime-local 本地时间 ↔ 带偏移 ISO）---------- */
 function localDatetimeToMs(s) {
@@ -60,10 +65,10 @@ Detail.render = function (node) {
   document.getElementById('detail-empty').classList.add('hidden');
   body.classList.remove('hidden');
 
-  if (!App._cmpDraft || App._cmpDraft.id !== node.id) App._cmpDraft = { id: node.id, text: '' };
-  if (!Detail._backfill || Detail._backfill.id !== node.id) {
-    Detail._backfill = { id: node.id, open: Detail._backfill ? !!Detail._backfill.open : false, value: '' };
-  }
+  // 草稿只读：渲染纯投影，绝不向 App._composerDrafts 写空槽
+  const cd = App._composerDrafts ? App._composerDrafts.get(node.id) : null;
+  const draftText = cd ? (cd.text || '') : '';
+  const tagDraft = Detail._tagDrafts.get(node.id) || '';
   if (Detail._lastNodeId !== node.id) { Detail._lastNodeId = node.id; Detail._waitEditId = null; }
 
   // 面包屑路径
@@ -87,7 +92,7 @@ Detail.render = function (node) {
   const refChips = refEnts.map((ent) => ({
     url: ent.url, kind: ent.kind, label: Core.shortNamesForRefs([ent], refEnts)[0] || ent.url,
   }));
-  const bf = Detail._backfill || { open: false, value: '' };
+  const bf = { open: !!(cd && cd.open), value: (cd && cd.backfillAt) || '' };
 
   body.innerHTML = `
     <div class="d-head">
@@ -102,7 +107,7 @@ Detail.render = function (node) {
           ${[0, 1, 2].map((p) => `<option value="${p}" ${node.priority === p ? 'selected' : ''}>${PRIORITY[p]}优先级</option>`).join('')}
         </select>
         <span class="d-due-wrap">
-          <input type="date" id="d-due" value="${node.due_at || ''}" title="${archLock ? '已归档的事项不能修改截止日期，请先移出归档' : '截止日期'}"${archLock ? ' disabled' : ''}>
+          <input type="date" id="d-due" value="${esc(node.due_at || '')}" title="${archLock ? '已归档的事项不能修改截止日期，请先移出归档' : '截止日期'}"${archLock ? ' disabled' : ''}>
           ${dueChips.map(([off, lb]) => `<button type="button" class="due-chip" data-dueoff="${off}"${archLock ? ' disabled' : ''} title="${archLock ? '已归档的事项不能修改截止日期，请先移出归档' : '快捷设置：' + lb}">${lb}</button>`).join('')}
           <button type="button" class="due-clear ${node.due_at ? '' : 'hidden'}" id="d-due-clear"${archLock ? ' disabled' : ''} title="清除截止日期">✕</button>
         </span>
@@ -112,7 +117,7 @@ Detail.render = function (node) {
       <div class="d-tags">
         <span class="d-tags-label">🏷 标签</span>
         ${(node.tags || []).map((t) => `<span class="tag-chip">${esc(t)}<button data-tagdel="${esc(t)}" title="移除标签">✕</button></span>`).join('')}
-        <input id="d-tag-add" type="text" placeholder="添加标签" maxlength="12">
+        <input id="d-tag-add" type="text" placeholder="添加标签" maxlength="12" value="${esc(tagDraft)}">
       </div>
       <div class="d-actions">
         ${(() => {
@@ -181,7 +186,7 @@ Detail.render = function (node) {
             ${infer ? '<span class="d-status-infer" id="d-status-infer">推断状态，请确认<button type="button" class="d-infer-ok" id="d-status-confirm" title="确认当前状态无误（不修改状态值）">确认</button></span>' : ''}`;
         })()}
       </div>
-      <textarea id="cmp-text" placeholder="记录备注 / 进展，回车发布到时间轴（Shift+回车换行）">${esc(App._cmpDraft.text)}</textarea>
+      <textarea id="cmp-text" placeholder="记录备注 / 进展，回车发布到时间轴（Shift+回车换行）">${esc(draftText)}</textarea>
       <div class="cmp-bf-bar">
         <button type="button" class="cmp-bf-toggle ${bf.value ? 'has-val' : ''}" id="cmp-bf-toggle" title="可选：将备注补记到指定发生时间（默认按当前时间）">🕐 ${bf.value ? '补记：' + esc(bf.value.slice(5).replace('T', ' ')) : '补记时间'}</button>
         <div class="cmp-bf-controls ${bf.open ? '' : 'hidden'}" id="cmp-bf-controls">
@@ -240,22 +245,50 @@ Detail.attachBodyHtml = function (ev) {
     <div class="ev-acts">${links}</div>`;
 };
 
+/* 备注编辑卡片内部 HTML：startNoteEdit 局部替换与 evHtml 草稿重绘共用同一结构 */
+function noteEditInnerHtml(evid, text) {
+  const id = esc(evid);
+  return `
+    <textarea class="d-note" data-evid="${id}" style="min-height:72px">${esc(text)}</textarea>
+    <div class="ev-edit-bar">
+      <button class="ev-mini primary" data-act="note-save" data-evid="${id}">保存</button>
+      <button class="ev-mini" data-act="note-cancel" data-evid="${id}">取消</button>
+    </div>`;
+}
+/* 改时编辑态 span：只替换 .ev-time 内部，外层 <div class="ev-time" data-evid> 容器原样保留 */
+function timeEditInnerHtml(evid, value) {
+  const id = esc(evid);
+  return `<span class="ev-time-edit">
+    <input type="datetime-local" class="ev-time-input" data-evid="${id}" value="${esc(value)}">
+    <button type="button" class="ev-mini primary" data-act="time-save" data-evid="${id}">保存</button>
+    <button type="button" class="ev-mini" data-act="time-cancel" data-evid="${id}">取消</button>
+  </span>`;
+}
+function timeInnerHtml(ev) {
+  const canDel = ev.type === 'note.added' || ev.type === 'attachment.added'; // 备注与产物为用户添加的内容，可删除
+  const echoMark = ev.origin !== 'user' ? '<span class="ev-echo-mark" title="非用户事件（回声/自动转移）">⚑</span> ' : '';
+  return `${echoMark}<span class="ev-ts" data-act="edit-time" data-evid="${ev.id}" title="点击修改发生时间（occurred_at；录入时间 recorded_at 不变）">${fmtTs(Core.tsOf(ev))}</span><button type="button" class="ev-time-btn" data-act="edit-time" data-evid="${ev.id}" title="修改发生时间（补记/改时）">改时</button><button class="ev-hide" data-act="hide" data-evid="${ev.id}" title="隐藏此条动态">隐藏</button>${canDel ? `<button class="ev-del" data-act="del" data-evid="${ev.id}" title="删除此条动态">删除</button>` : ''}`;
+}
+
 Detail.evHtml = function (ev, isLast) {
+  const noteDraft = Detail._noteDrafts.get(ev.id);
+  const timeDraft = Detail._timeDrafts.get(ev.id);
   let bodyHtml = '';
   if (ev.type === 'note.added') {
-    bodyHtml = `<div class="ev-card"><div class="ev-note-text" data-act="edit-note" data-evid="${ev.id}" title="点击编辑">${esc(ev.payload.text)}</div></div>`;
+    bodyHtml = noteDraft
+      ? `<div class="ev-card">${noteEditInnerHtml(ev.id, noteDraft.text)}</div>`
+      : `<div class="ev-card"><div class="ev-note-text" data-act="edit-note" data-evid="${ev.id}" title="点击编辑">${esc(ev.payload.text)}</div></div>`;
   } else if (ev.type === 'attachment.added') {
     bodyHtml = Detail.attachBodyHtml(ev);
   } else {
     const parentTitle = ev.parent_id && getTask(ev.parent_id) ? getTask(ev.parent_id).title : ev.payload.parent_title;
     bodyHtml = `<div class="ev-title">${esc(Core.evLabel(ev, parentTitle))}</div>`;
   }
-  const canDel = ev.type === 'note.added' || ev.type === 'attachment.added'; // 备注与产物为用户添加的内容，可删除
-  const echoMark = ev.origin !== 'user' ? '<span class="ev-echo-mark" title="非用户事件（回声/自动转移）">⚑</span> ' : '';
+  const timeHtml = timeDraft ? timeEditInnerHtml(ev.id, timeDraft.value) : timeInnerHtml(ev);
   return `<div class="ev ${Core.evCatOf(ev)}${ev.origin !== 'user' ? ' echo' : ''}${isLast ? ' last' : ''}">
     <span class="ev-dot"></span>
     ${bodyHtml}
-    <div class="ev-time" data-evid="${ev.id}">${echoMark}<span class="ev-ts" data-act="edit-time" data-evid="${ev.id}" title="点击修改发生时间（occurred_at；录入时间 recorded_at 不变）">${fmtTs(Core.tsOf(ev))}</span><button type="button" class="ev-time-btn" data-act="edit-time" data-evid="${ev.id}" title="修改发生时间（补记/改时）">改时</button><button class="ev-hide" data-act="hide" data-evid="${ev.id}" title="隐藏此条动态">隐藏</button>${canDel ? `<button class="ev-del" data-act="del" data-evid="${ev.id}" title="删除此条动态">删除</button>` : ''}</div>
+    <div class="ev-time" data-evid="${ev.id}">${timeHtml}</div>
   </div>`;
 };
 
@@ -492,13 +525,18 @@ Detail.bind = function (taskId) {
   // R4 引用胶囊：仅用系统默认浏览器打开 http(s) 链接（主进程二次校验协议）
   bindRefChips();
 
-  // 标签：回车添加，✕ 移除（整理动作，不记入事件日志）
+  // 标签：回车添加，✕ 移除（整理动作，不记入事件日志）；输入草稿按 taskId 存 Map
   const tagAdd = document.getElementById('d-tag-add');
+  tagAdd.addEventListener('input', () => {
+    if (tagAdd.value) Detail._tagDrafts.set(taskId, tagAdd.value);
+    else Detail._tagDrafts.delete(taskId);
+  });
   tagAdd.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     const t = get(); if (!t) return;
     const v = tagAdd.value.trim();
+    Detail._tagDrafts.delete(taskId);
     t.tags = t.tags || [];
     if (v && !t.tags.includes(v)) {
       t.tags.push(v);
@@ -690,7 +728,9 @@ Detail.bind = function (taskId) {
   };
 
   // 时间轴内操作（委托）：编辑备注 / 隐藏 / 恢复 / 打开附件
-  document.getElementById('d-scroll').addEventListener('click', (e) => {
+  // 注：#d-scroll 每次 Detail.render 都随 body.innerHTML 重建，故在此 addEventListener 不会在同一节点上累加
+  const scrollEl = document.getElementById('d-scroll');
+  scrollEl.addEventListener('click', (e) => {
     const actEl = e.target.closest('[data-act]');
     const t = get(); if (!t) return;
     if (actEl) {
@@ -711,6 +751,7 @@ Detail.bind = function (taskId) {
           const isFile = ev.type === 'attachment.added' && ev.payload.stored_name && !ev.payload.gone;
           if (isFile) window.api.deleteAttachment(ev.payload.stored_name); // 附件文件一并删除（stored_name 全局唯一，无他处引用）
           App.state.eventLog = App.state.eventLog.filter((x) => x.id !== ev.id);
+          Detail._noteDrafts.delete(ev.id); Detail._timeDrafts.delete(ev.id); // 同步清理该事件草稿
           if (isFile) saveNow(); else save(); // 删物理文件立即落盘状态，防止崩溃留下破图引用
           Detail.render(t); refresh(); // refresh 同步行内 📎/🗎 角标与动态计数
           toast('已删除');
@@ -736,26 +777,71 @@ Detail.bind = function (taskId) {
       else window.api.openAttachment(hit.dataset.stored);
     }
   });
+  // 草稿同步与改时键盘快捷键统一委托：evHtml 重绘生成的编辑框无需逐个重绑，且动态读取当前 taskId
+  scrollEl.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el || !el.classList || !el.dataset) return;
+    const evid = el.dataset.evid;
+    if (!evid) return;
+    if (el.classList.contains('d-note')) {
+      const d = Detail._noteDrafts.get(evid);
+      if (d) d.text = el.value;
+    } else if (el.classList.contains('ev-time-input')) {
+      const d = Detail._timeDrafts.get(evid);
+      if (d) d.value = el.value;
+    }
+  });
+  scrollEl.addEventListener('keydown', (e) => {
+    const el = e.target;
+    if (!el || !el.classList || !el.classList.contains('ev-time-input')) return;
+    if (e.isComposing || e.keyCode === 229) return; // 输入法组合中 Enter/Escape 不提交不取消
+    const evid = el.dataset.evid;
+    if (e.key !== 'Enter' && e.key !== 'Escape') return;
+    e.preventDefault(); e.stopPropagation();
+    const ev = findEv(evid);
+    const task = (ev && getTask(ev.node_id)) || getTask(Detail.taskId) || { id: Detail.taskId };
+    Detail.finishTimeEdit(task, e.key === 'Enter', evid);
+  });
 
   // ---------- 底部发布区 ----------
+  // 草稿键控存 App._composerDrafts: Map<taskId, { text, backfillAt, open? }>；render 只读，仅在事件回调里 set/delete
+  const composerDrafts = () => App._composerDrafts || (App._composerDrafts = new Map());
+  const getCd = (create) => {
+    const drafts = composerDrafts();
+    let d = drafts.get(taskId);
+    if (!d && create) { d = { text: '', backfillAt: '', open: false }; drafts.set(taskId, d); }
+    return d || null;
+  };
+  const pruneCd = () => {
+    if (!App._composerDrafts) return;
+    const d = App._composerDrafts.get(taskId);
+    if (d && !d.text && !d.backfillAt && !d.open) App._composerDrafts.delete(taskId);
+  };
   const ta = document.getElementById('cmp-text');
   const bfToggle = document.getElementById('cmp-bf-toggle');
   const bfControls = document.getElementById('cmp-bf-controls');
   const bfInput = document.getElementById('cmp-bf-input');
   const syncBfToggle = () => {
-    const v = Detail._backfill.value || '';
+    const cd = App._composerDrafts ? App._composerDrafts.get(taskId) : null;
+    const v = (cd && cd.backfillAt) || '';
+    const open = !!(cd && cd.open);
     bfToggle.textContent = v ? `🕐 补记：${v.slice(5).replace('T', ' ')}` : '🕐 补记时间';
     bfToggle.classList.toggle('has-val', !!v);
+    bfControls.classList.toggle('hidden', !open);
   };
   bfToggle.onclick = () => {
-    Detail._backfill.open = !Detail._backfill.open;
-    bfControls.classList.toggle('hidden', !Detail._backfill.open);
-    if (Detail._backfill.open) bfInput.focus();
+    const cd = getCd(true);
+    cd.open = !cd.open;
+    bfControls.classList.toggle('hidden', !cd.open);
+    pruneCd();
+    if (cd.open) bfInput.focus();
   };
-  bfInput.addEventListener('input', () => { Detail._backfill.value = bfInput.value; syncBfToggle(); });
-  bfInput.addEventListener('change', () => { Detail._backfill.value = bfInput.value; syncBfToggle(); });
+  bfInput.addEventListener('input', () => { getCd(true).backfillAt = bfInput.value; pruneCd(); syncBfToggle(); });
+  bfInput.addEventListener('change', () => { getCd(true).backfillAt = bfInput.value; pruneCd(); syncBfToggle(); });
   document.getElementById('cmp-bf-now').onclick = () => {
-    Detail._backfill.value = ''; bfInput.value = ''; syncBfToggle(); ta.focus();
+    const cd = getCd(false);
+    if (cd) { cd.backfillAt = ''; pruneCd(); }
+    bfInput.value = ''; syncBfToggle(); ta.focus();
   };
   const publish = () => {
     const t = get(); if (!t) return;
@@ -763,7 +849,8 @@ Detail.bind = function (taskId) {
     const v = box ? box.value.trim() : '';
     if (!v) return;
     // R3 补记：只设置该备注的 occurred_at（recorded_at 仍由 logEvent 写当前真实时间）
-    const rawBf = bfInput ? bfInput.value : (Detail._backfill.value || '');
+    const cd = App._composerDrafts ? App._composerDrafts.get(t.id) : null;
+    const rawBf = bfInput ? bfInput.value : ((cd && cd.backfillAt) || '');
     let bfMs = null;
     const opts = {};
     if (rawBf) {
@@ -772,8 +859,7 @@ Detail.bind = function (taskId) {
       opts.occurred_at = Core.isoFromMs(bfMs);
     }
     logEvent('note.added', t.id, t.parentId || null, { text: v }, opts); // 备注原文逐字存储；logEvent 内统一触发 todo→doing 与祖先链自动推进
-    App._cmpDraft = { id: t.id, text: '' };
-    Detail._backfill = { id: t.id, open: false, value: '' }; // 发布后重置回默认（当前时间）并收起
+    if (App._composerDrafts) App._composerDrafts.delete(t.id); // 发布成功清草稿（收起补记行并恢复当前时间）
     save(); refresh(); Detail.render(t);
     const nbox = document.getElementById('cmp-text');
     if (nbox) nbox.focus();
@@ -782,7 +868,7 @@ Detail.bind = function (taskId) {
       toast(`已补记到 ${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}（可在对应日期动态中查看）`);
     }
   };
-  ta.addEventListener('input', () => { App._cmpDraft.text = ta.value; });
+  ta.addEventListener('input', () => { getCd(true).text = ta.value; pruneCd(); });
   ta.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       if (e.isComposing || e.keyCode === 229) return; // 输入法选词回车不发布备注
@@ -815,20 +901,24 @@ Detail.bind = function (taskId) {
 /* ---------- 备注节点编辑 ---------- */
 Detail.startNoteEdit = function (task, evid) {
   const ev = App.state.eventLog.find((x) => x.id === evid); if (!ev) return;
-  const textEl = document.querySelector(`#d-scroll .ev-note-text[data-evid="${evid}"]`);
+  // 已处于编辑态：只聚焦，绝不冲掉正在输入的草稿
+  const existing = document.querySelector(`#d-scroll textarea.d-note[data-evid="${CSS.escape(String(evid))}"]`);
+  if (existing) { existing.focus(); return; }
+  const textEl = document.querySelector(`#d-scroll .ev-note-text[data-evid="${CSS.escape(String(evid))}"]`);
   if (!textEl) return;
-  // 若该条备注已处于编辑态，不重复替换（避免点两次“编辑”把正在改的草稿冲掉）
-  const oldCard = document.querySelector(`#d-scroll textarea.d-note[data-evid="${evid}"]`);
-  if (oldCard) { oldCard.focus(); return; }
   const card = textEl.closest('.ev-card');
-  card.innerHTML = `
-    <textarea class="d-note" data-evid="${esc(evid)}" style="min-height:72px">${esc(ev.payload.text)}</textarea>
-    <div class="ev-edit-bar">
-      <button class="ev-mini primary" data-act="note-save" data-evid="${esc(evid)}">保存</button>
-      <button class="ev-mini" data-act="note-cancel" data-evid="${esc(evid)}">取消</button>
-    </div>`;
+  if (!card) return;
+  let draft = Detail._noteDrafts.get(evid);
+  if (!draft) {
+    draft = { taskId: ev.node_id || (task && task.id), text: ev.payload.text || '' };
+    Detail._noteDrafts.set(evid, draft);
+  }
+  card.innerHTML = noteEditInnerHtml(evid, draft.text);
   const ta = card.querySelector('textarea.d-note');
-  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  if (ta) {
+    ta.focus();
+    try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (_) {}
+  }
 };
 
 Detail.finishNoteEdit = function (task, doSave, evid) {
@@ -836,9 +926,15 @@ Detail.finishNoteEdit = function (task, doSave, evid) {
   const ta = evid
     ? document.querySelector(`#d-scroll textarea.d-note[data-evid="${CSS.escape(String(evid))}"]`)
     : document.querySelector('#d-scroll textarea.d-note');
-  if (ta && doSave) {
-    const ev = App.state.eventLog.find((x) => x.id === ta.dataset.evid);
-    if (ev && ta.value.trim()) ev.payload.text = ta.value.trim(); // 静默更新，不额外记录事件
+  const id = ta ? (ta.dataset.evid || evid) : evid;
+  if (id) {
+    if (doSave) {
+      const ev = App.state.eventLog.find((x) => x.id === id);
+      const draft = Detail._noteDrafts.get(id);
+      const val = ta ? ta.value : (draft ? draft.text : '');
+      if (ev && val.trim()) ev.payload.text = val.trim(); // 静默更新，不额外记录事件
+    }
+    Detail._noteDrafts.delete(id); // 保存关闭或取消时清理该条草稿；其余并行草稿由 render 从 Map 恢复
   }
   save(); Detail.render(task);
 };
@@ -851,45 +947,57 @@ Detail.startTimeEdit = function (taskId, evid) {
   if (!row) return;
   const existing = row.querySelector('.ev-time-input');
   if (existing) { existing.focus(); return; } // 重复点击不冲掉正在输入的草稿
-  row.innerHTML = `<span class="ev-time-edit">
-    <input type="datetime-local" class="ev-time-input" data-evid="${esc(evid)}" value="${esc(toDatetimeLocalValue(ev.occurred_at))}">
-    <button type="button" class="ev-mini primary" data-act="time-save" data-evid="${esc(evid)}">保存</button>
-    <button type="button" class="ev-mini" data-act="time-cancel" data-evid="${esc(evid)}">取消</button>
-  </span>`;
+  let draft = Detail._timeDrafts.get(evid);
+  if (!draft) {
+    draft = { taskId: ev.node_id || taskId, value: toDatetimeLocalValue(ev.occurred_at) };
+    Detail._timeDrafts.set(evid, draft);
+  }
+  // 保留外层 <div class="ev-time" data-evid> 容器；keydown（Enter/Escape）由 #d-scroll 统一委托处理
+  row.innerHTML = timeEditInnerHtml(evid, draft.value);
   const inp = row.querySelector('.ev-time-input');
-  inp.focus();
-  inp.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return; // 输入法组合中 Enter/Escape 不提交不取消
-    if (e.key === 'Enter') {
-      e.preventDefault(); e.stopPropagation();
-      Detail.finishTimeEdit(getTask(taskId) || { id: taskId }, true, evid);
-    } else if (e.key === 'Escape') {
-      e.preventDefault(); e.stopPropagation();
-      Detail.finishTimeEdit(getTask(taskId) || { id: taskId }, false, evid);
-    }
-  });
+  if (inp) inp.focus();
 };
 
 Detail.finishTimeEdit = function (task, doSave, evid) {
   const inp = evid
     ? document.querySelector(`#d-scroll .ev-time-input[data-evid="${CSS.escape(String(evid))}"]`)
     : document.querySelector('#d-scroll .ev-time-input');
-  if (doSave && inp) {
-    const ev = App.state.eventLog.find((x) => x.id === (inp.dataset.evid || evid));
-    const ms = localDatetimeToMs(inp.value);
-    if (!ev || ms == null) { toast('发生时间无效，未保存'); return; }
+  const id = (inp && (inp.dataset.evid || evid)) || evid;
+  if (doSave) {
+    const ev = App.state.eventLog.find((x) => x.id === id);
+    const draft = id ? Detail._timeDrafts.get(id) : null;
+    const value = inp ? inp.value : (draft ? draft.value : '');
+    const ms = localDatetimeToMs(value);
+    if (!ev || ms == null) { toast('发生时间无效，未保存'); return; } // 时间无效：保留草稿键与编辑框
     if (Core.tsOf(ev) !== ms) {
       ev.occurred_at = Core.isoFromMs(ms); // recorded_at 保持不变
       save(); refresh();
     }
   }
-  // 取消或已保存：直接按 eventLog 当前值重绘（不读取输入框残留草稿）
+  if (id) Detail._timeDrafts.delete(id);
   if (task) Detail.render(task);
+};
+
+/* ---------- 删除任务时批量清理草稿（app.js deleteNode 契约） ---------- */
+Detail.pruneDraftsForTasks = function (idSet) {
+  if (!idSet) return;
+  const ids = idSet instanceof Set ? idSet : new Set(idSet);
+  if (App._composerDrafts) {
+    for (const id of ids) App._composerDrafts.delete(id);
+  }
+  for (const id of ids) Detail._tagDrafts.delete(id);
+  for (const [evid, d] of Detail._noteDrafts) {
+    if (d && ids.has(d.taskId)) Detail._noteDrafts.delete(evid);
+  }
+  for (const [evid, d] of Detail._timeDrafts) {
+    if (d && ids.has(d.taskId)) Detail._timeDrafts.delete(evid);
+  }
 };
 
 /* ---------- 上传附件 ---------- */
 Detail.uploadFiles = async function (taskId, fileList) {
   const t = getTask(taskId); if (!t || !fileList || !fileList.length) return;
+  let ok = 0, fail = 0, firstErr = '';
   for (const f of fileList) {
     try {
       const buf = await f.arrayBuffer();
@@ -898,12 +1006,22 @@ Detail.uploadFiles = async function (taskId, fileList) {
         name: meta.name, stored_name: meta.storedName, mime: meta.mime, size: meta.size,
       });
       save();
+      ok++;
     } catch (err) {
-      toast('附件保存失败：' + (err.message || err));
+      fail++;
+      if (fail === 1) {
+        const msg = err && (err.message || err);
+        firstErr = msg != null && msg !== '' ? String(msg) : '未知错误';
+      }
     }
   }
   Detail.render(getTask(taskId)); refresh();
   const ta = document.getElementById('cmp-text'); // 粘贴/选图后焦点回到输入框，便于连续操作
   if (ta) ta.focus();
-  toast(`已添加 ${fileList.length} 个节点产物`);
+  if (fail) {
+    if (ok > 0) toast(`已添加 ${ok} 个节点产物，${fail} 个失败：${firstErr}`);
+    else toast(`附件保存失败（${fail} 个）：${firstErr}`);
+  } else {
+    toast(`已添加 ${ok} 个节点产物`);
+  }
 };
