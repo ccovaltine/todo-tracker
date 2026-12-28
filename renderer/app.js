@@ -247,11 +247,13 @@ async function onBackupModalClick(e) {
         return; // 保持 App._restoring = true 直到 reload，阻止 beforeunload 保存旧内存
       }
       if (r && r.rolledBack === true) {
-        // 主进程确认线上磁盘已回滚/未改动：同样保持写锁直到 reload，从磁盘重读一致状态
+        // 主进程确认线上磁盘已回滚/未改动：保持写锁（App._restoring 不解除），展示具体失败原因，
+        // 由用户点击「放弃当前内存，重新加载磁盘数据」显式重读；不再 500ms 自动 reload 把错误原因刷掉。
         App._bkBusy = false;
-        toast('恢复中断，已回滚到恢复前状态，正在重新载入…');
+        App._bkErr = '恢复未完成：' + ((r && r.error) || '未知原因') + '。当前数据未被覆盖（已回滚/未改动），写保护继续保持。';
+        App._bkErrNeedReload = true;
+        toast('恢复未完成，已保护原数据（详见弹窗说明）');
         renderBackupModal();
-        setTimeout(() => { location.reload(); }, 500);
         return;
       }
       // 回滚未完成（或返回结果异常）：线上可能是半恢复混合态，绝不解除写锁，交用户显式重读磁盘

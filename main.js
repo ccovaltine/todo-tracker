@@ -180,7 +180,10 @@ function localStampCompact(d = new Date()) {
 
 let _backupRunning = false;
 // 把当前线上数据完整复制为独立快照并落位到 backups\<folderName>（folderName 须为合法月度或 pre-restore 名称）
-function writeFullSnapshotSync(folderName) {
+// opts.allowInvalidDataJson：仅用于「恢复前保险存档」——线上 data.json 已损坏时也要把原始字节逐字留存下来用于追溯/手工抢救，
+// 绝不用 JSON.parse 阻断恢复本身；月度正式备份不传此项，继续拒绝把损坏 JSON 覆盖进月备。
+function writeFullSnapshotSync(folderName, opts = {}) {
+  const allowInvalidDataJson = !!opts.allowInvalidDataJson;
   const root = BACKUP_DIR();
   const stamp = Date.now() + '-' + crypto.randomBytes(3).toString('hex');
   const tmpName = `.building-${folderName}-${stamp}`;
@@ -190,10 +193,10 @@ function writeFullSnapshotSync(folderName) {
   fs.mkdirSync(root, { recursive: true });
   try {
     fs.mkdirSync(tmpDir, { recursive: true });
-    // 1) 独立物理复制全部数据
+    // 1) 独立物理复制全部数据（data.json 以原始 Buffer 字节复制，不经过编码/序列化转换）
     const stats = { bytes: 0, copied: 0 };
-    const dataSize = fs.statSync(DATA_FILE()).size;
-    fs.copyFileSync(DATA_FILE(), path.join(tmpDir, 'data.json'));
+    const dataBuf = fs.readFileSync(DATA_FILE());
+    fs.writeFileSync(path.join(tmpDir, 'data.json'), dataBuf);
     for (const f of ['settings.json', 'window-state.json']) {
       const s = path.join(app.getPath('userData'), f);
       if (fs.existsSync(s)) { fs.copyFileSync(s, path.join(tmpDir, f)); stats.bytes += fs.statSync(s).size; }
@@ -201,15 +204,13 @@ function writeFullSnapshotSync(folderName) {
     copySubdirReadOnly(path.join(app.getPath('userData'), 'attachments'), path.join(tmpDir, 'attachments'), stats);
     copySubdirReadOnly(path.join(app.getPath('userData'), 'summaries'), path.join(tmpDir, 'summaries'), stats);
 
-    // 2) 完整性校验：data.json 必须是合法 JSON，附件文件数必须与源目录完全一致
-    const srcRaw = fs.readFileSync(DATA_FILE(), 'utf-8'); // 若复制期间又有新保存，重取最新原子文件
-    JSON.parse(srcRaw);
-    fs.writeFileSync(path.join(tmpDir, 'data.json'), srcRaw, 'utf-8');
+    // 2) 完整性校验：附件文件数必须与源目录完全一致；月度备份额外要求 data.json 为合法 JSON
+    if (!allowInvalidDataJson) JSON.parse(dataBuf.toString('utf-8'));
     const srcAttCount = readDirFileCount(path.join(app.getPath('userData'), 'attachments'));
     const bakAttCount = readDirFileCount(path.join(tmpDir, 'attachments'));
     if (srcAttCount !== bakAttCount) throw new Error(`附件数量校验不一致（源 ${srcAttCount} / 备份 ${bakAttCount}）`);
 
-    const info = { id: folderName, month: BACKUP_MONTH_RE.test(folderName) ? folderName : undefined, kind: BACKUP_MONTH_RE.test(folderName) ? 'month' : 'pre-restore', at: new Date().toISOString(), dataBytes: Buffer.byteLength(srcRaw), totalBytes: stats.bytes + Buffer.byteLength(srcRaw), attachmentCount: bakAttCount };
+    const info = { id: folderName, month: BACKUP_MONTH_RE.test(folderName) ? folderName : undefined, kind: BACKUP_MONTH_RE.test(folderName) ? 'month' : 'pre-restore', at: new Date().toISOString(), dataBytes: dataBuf.length, totalBytes: stats.bytes + dataBuf.length, attachmentCount: bakAttCount };
     fs.writeFileSync(path.join(tmpDir, 'backup-info.json'), JSON.stringify(info, null, 2), 'utf-8');
 
     // 3) 落位：若目标已存在，先改名为 .old-* 暂存，再把新目录改名为正式目录，最后才清理 .old-*
@@ -298,7 +299,7 @@ function restoreFromBackup(id) {
         tick += 1000; // 同一秒内连续恢复时顺延秒位，保证保险存档名唯一且格式合法
         candidateId = 'pre-restore-' + localStampCompact(new Date(tick));
       }
-      writeFullSnapshotSync(candidateId); // 抛异常会进入 catch，不会改动线上任何文件
+      writeFullSnapshotSync(candidateId, { allowInvalidDataJson: true }); // 线上 data.json 可能正是损坏文件：原样字节入保险存档；抛异常不会改动线上任何文件
       safetyId = candidateId;
     }
 
