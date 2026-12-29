@@ -67,6 +67,7 @@ const Core = (() => {
       case 'status.changed':
       case 'archived.changed': return 'status';
       case 'node.created': return e.parent_id ? 'sub' : 'attr';
+      case 'node.moved': return 'attr';
       case 'node.deleted': return e.parent_id ? 'sub' : 'attr';
       case 'attachment.added': return 'file';
       default: return 'attr'; // node.renamed / due.changed / attr.echo / 未知
@@ -86,6 +87,10 @@ const Core = (() => {
         return '创建事项' + (p.due_at ? `，截止 ${p.due_at}` : '');
       }
       case 'node.renamed': return `修改标题：「${p.from}」→「${p.to}」`;
+      case 'node.moved': {
+        if (e.parent_id) return `移至「${parentTitle != null && parentTitle !== '' ? parentTitle : '父级事项'}」下`;
+        return '移至顶层';
+      }
       case 'node.deleted': return (e.parent_id ? '删除分项：' : '删除主项：') + `${p.title}${p.descendant_count ? `（含 ${p.descendant_count} 个子分项）` : ''}`;
       case 'status.changed': {
         if (p.to === 'done') return '标记完成';
@@ -132,24 +137,60 @@ const Core = (() => {
     }
     const data = cloneJson(input); // 深拷贝，纯函数不改动入参
     const out = [];
-    const mk = (ev, type, origin, payload, extra) => Object.assign(
-      { id: ev.id || uid(), type, origin, occurred_at: isoFromMs(ev.ts), recorded_at: isoFromMs(ev.ts), node_id: null, parent_id: null, payload: payload || {} },
-      ev.hidden ? { hidden: true } : {}, extra || {});
+    let curParentId = null;       // 当前遍历节点的真实父 id（供 mk 默认 parent_id 使用，extra.parent_id 仍可显式覆盖）
+    let curTsMap = new Map();     // 当前节点旧事件对象 → 有限毫秒时间戳（坏 ts 已回退相邻合法时间）
+    const mk = (ev, type, origin, payload, extra) => {
+      let t = curTsMap.get(ev);
+      if (!Number.isFinite(t)) { const rawTs = Number(ev && ev.ts); t = Number.isFinite(rawTs) ? rawTs : Date.now(); }
+      const iso = isoFromMs(t);
+      return Object.assign(
+        { id: ev.id || uid(), type, origin, occurred_at: iso, recorded_at: iso, node_id: null, parent_id: curParentId, payload: payload || {} },
+        ev.hidden ? { hidden: true } : {}, extra || {});
+    };
 
     /* ---- 逐节点：字段迁移 + 事件映射 ---- */
     const nodesById = new Map();
-    (function walkReg(list, ancestors) {
+    const actualParent = new Map(); // node.id -> 树遍历实际父 id（根为 null）
+    (function walkReg(list, parentId, ancestors) {
       for (const n of asArray(list)) {
         if (!n || typeof n !== 'object' || ancestors.has(n)) continue;
         nodesById.set(n.id, n);
+        actualParent.set(n.id, parentId);
         const next = new Set(ancestors); next.add(n);
-        walkReg(n.children, next);
+        walkReg(n.children, n.id, next);
       }
-    })(data.roots, new Set());
+    })(data.roots, null, new Set());
+    // 剔除树根与各级 children 里的 null/原始值等非对象条目，防止迁移后下游遍历解引用 c.status 抛错
+    data.roots = asArray(data.roots).filter((n) => n && typeof n === 'object');
+    for (const node of nodesById.values()) {
+      if (Array.isArray(node.children)) node.children = node.children.filter((c) => c && typeof c === 'object');
+    }
 
     for (const node of nodesById.values()) {
-      const oldEvents = Array.isArray(node.events) ? node.events.slice().sort((a, b) => a.ts - b.ts) : [];
-      const hasNoteBefore = (ts) => oldEvents.some((ev) => ev.type === 'note' && ev.ts <= ts);
+      curParentId = actualParent.has(node.id) ? (actualParent.get(node.id) || null) : (node.parentId || null);
+      curTsMap = new Map();
+      const rawEvents = Array.isArray(node.events) ? node.events : [];
+      const validEvents = rawEvents.filter((ev) => ev && typeof ev === 'object');
+      if (validEvents.length !== rawEvents.length) {
+        warnings.push(`节点「${node.title || node.id}」的 events 含 ${rawEvents.length - validEvents.length} 条非对象记录，迁移时已跳过`);
+      }
+      const tsSortKey = (ev) => { const n = Number(ev && ev.ts); return Number.isFinite(n) ? n : Infinity; };
+      const oldEvents = validEvents.slice().sort((a, b) => { // 非有限 ts 排末尾，比较器不产 NaN，同刻稳定
+        const ta = tsSortKey(a), tb = tsSortKey(b);
+        return ta < tb ? -1 : ta > tb ? 1 : 0;
+      });
+      let badTsCount = 0;
+      for (let i = 0; i < oldEvents.length; i++) {
+        const rawTs = Number(oldEvents[i] && oldEvents[i].ts);
+        if (Number.isFinite(rawTs)) { curTsMap.set(oldEvents[i], rawTs); continue; }
+        badTsCount++;
+        let fb = NaN; // 优先前一条合法 ts，其次后一条合法 ts，最后 Date.now()
+        for (let j = i - 1; j >= 0 && !Number.isFinite(fb); j--) { const t = Number(oldEvents[j].ts); if (Number.isFinite(t)) fb = t; }
+        for (let j = i + 1; j < oldEvents.length && !Number.isFinite(fb); j++) { const t = Number(oldEvents[j].ts); if (Number.isFinite(t)) fb = t; }
+        curTsMap.set(oldEvents[i], Number.isFinite(fb) ? fb : Date.now());
+      }
+      if (badTsCount) warnings.push(`节点「${node.title || node.id}」有 ${badTsCount} 条旧事件时间戳缺失或非法，已用相邻合法时间兜底`);
+      const hasNoteBefore = (ts) => oldEvents.some((ev) => ev.type === 'note' && Number(ev.ts) <= ts);
       const hasAnyNote = oldEvents.some((ev) => ev.type === 'note');
 
       /* 1) 事件映射（时间序），同时顺带仿真工作流状态 */
@@ -188,7 +229,7 @@ const Core = (() => {
               out.push(mk(ev, 'node.created', 'user', { title: title0, ...(dm ? { due_at: dm[1] } : {}) },
                 { node_id: node.id, parent_id: null }));
             } else { // v1 迁移合成的「分项（自旧版迁移）」等
-              out.push(mk(ev, 'node.created', 'user', { title: node.title }, { node_id: node.id, parent_id: node.parentId || null }));
+              out.push(mk(ev, 'node.created', 'user', { title: node.title }, { node_id: node.id, parent_id: curParentId }));
             }
             break;
           }
@@ -262,12 +303,17 @@ const Core = (() => {
       /* 2) subtask-add 与子节点 created 回声配对 → 子节点 node.created。
          同一毫秒可能有多对（createChild 同步连发两条），先按时间（±2ms）、耗尽后按标题，且每个子节点至多配对一次 */
       const usedChildren = new Set();
+      const rawKids = asArray(node.children);
+      const kids = rawKids.filter((c) => c && typeof c === 'object');
+      if (kids.length !== rawKids.length) {
+        warnings.push(`节点「${node.title || node.id}」的 children 含 ${rawKids.length - kids.length} 条非对象子项，迁移时已跳过`);
+      }
       for (const sp of subPairs) {
-        const kids = asArray(node.children);
-        const child = kids.find((c) => !usedChildren.has(c.id) && (() => {
-          const ce = asArray(c.events).find((e2) => e2.type === 'created' && String(e2.text).startsWith('创建为'));
-          return ce && Math.abs(ce.ts - sp.ts) <= 2;
-        })()) || kids.find((c) => !usedChildren.has(c.id) && c.title === sp.title); // 兜底：按标题
+        const spTs = Number(sp.ts);
+        const child = kids.find((c) => c && !usedChildren.has(c.id) && (() => {
+          const ce = asArray(c.events).find((e2) => e2 && e2.type === 'created' && String(e2.text).startsWith('创建为'));
+          return ce && Number.isFinite(Number(ce.ts)) && Number.isFinite(spTs) && Math.abs(Number(ce.ts) - spTs) <= 2;
+        })()) || kids.find((c) => c && !usedChildren.has(c.id) && c.title === sp.title); // 兜底：按标题
         if (child) usedChildren.add(child.id);
         const childId = child ? child.id : 'ghost_' + uid();
         out.push(mk(sp.ev, 'node.created', 'user', { title: sp.title, ...(child ? {} : { parent_title: node.title }) },
@@ -294,11 +340,11 @@ const Core = (() => {
       delete node.aborted;
       if (status === 'done' && !node.completedAt) {
         const ce = oldEvents.filter((e2) => ['complete', 'subtask-done'].includes(e2.type)).pop();
-        node.completedAt = ce ? ce.ts : (node.updatedAt || node.createdAt || null);
+        node.completedAt = ce ? (curTsMap.get(ce) ?? null) : (node.updatedAt || node.createdAt || null);
       }
       if (status === 'dropped' && !node.abortedAt) {
         const ae = oldEvents.filter((e2) => e2.type === 'abort' && !String(e2.text).includes('恢复')).pop();
-        node.abortedAt = ae ? ae.ts : (node.updatedAt || node.createdAt || null);
+        node.abortedAt = ae ? (curTsMap.get(ae) ?? null) : (node.updatedAt || node.createdAt || null);
       }
       /* 终态时间戳与事件仿真对齐：事件流证明已恢复（sim=doing/todo）则清掉旧时间戳；
          无状态事件（sim=null，布尔回填）沿用原 completedAt/abortedAt 既有事实 */
@@ -308,7 +354,9 @@ const Core = (() => {
       if (!node.note) node.note = '';
       // 旧版备注字段兜底（极老数据未跑过 migrateLegacyNotes）：直接折算为一条 note.added
       if (node.note) {
-        out.push({ id: uid(), type: 'note.added', origin: 'user', occurred_at: isoFromMs(node.updatedAt || node.createdAt || Date.now()), recorded_at: isoFromMs(node.updatedAt || node.createdAt || Date.now()), node_id: node.id, parent_id: node.parentId || null, payload: { text: node.note } });
+        const nts = Number(node.updatedAt || node.createdAt);
+        const nIso = isoFromMs(Number.isFinite(nts) ? nts : Date.now());
+        out.push({ id: uid(), type: 'note.added', origin: 'user', occurred_at: nIso, recorded_at: nIso, node_id: node.id, parent_id: curParentId, payload: { text: node.note } });
         node.note = '';
       }
     }
@@ -376,7 +424,7 @@ const Core = (() => {
        histInfo: Map<string, {title, parent_id}>, // 历史节点标题与父链
        isDeletedByDayEnd(nodeId, parentId?): boolean, // 自身或任一历史祖先截至当日末已删即为 true（seen 防环，缺 created 历史时回退事件 parent_id）
      } */
-  function buildDeletionContext(eventLog, dayEnd) {
+  function buildDeletionContext(eventLog, dayEnd, roots) {
     let endMs;
     if (typeof dayEnd === 'number') endMs = dayEnd;
     else if (dayEnd instanceof Date) endMs = dayEnd.getTime();
@@ -384,32 +432,76 @@ const Core = (() => {
     else endMs = Date.parse(dayEnd);
 
     const logs = asArray(eventLog);
-    const histInfo = new Map(); // node_id -> { title, parent_id }
+    const histInfo = new Map();   // node_id -> { title, parent_id }（仅应用截至 dayEnd 的事件）
     const deletedIds = new Set(); // 截至 dayEnd 已直接删除的根节点 ID
-    for (const e of logs) {
-      if (!e || !e.node_id) continue;
-      if (e.type === 'node.created' && !histInfo.has(e.node_id)) {
-        histInfo.set(e.node_id, { title: e.payload?.title || '', parent_id: e.parent_id || null });
-      } else if (e.type === 'node.renamed' && histInfo.has(e.node_id) && e.payload?.to) {
-        histInfo.get(e.node_id).title = e.payload.to;
-      } else if (e.type === 'node.deleted') {
-        if (tsOf(e) <= endMs) deletedIds.add(e.node_id);
-        const h = histInfo.get(e.node_id);
-        if (h) {
+    const createdSeen = new Set(); // 截至 dayEnd 已见正式 node.created 的节点
+    const eventParent = new Map(); // node_id -> 历史事件中出现的非空父 id（histInfo 缺链时回退）
+    const evTs = (e) => { const t = tsOf(e); return Number.isFinite(t) ? t : Infinity; };
+    const ordered = logs.filter((e) => e && e.node_id).map((e, i) => ({ e, i }))
+      .sort((a, b) => { const ta = evTs(a.e), tb = evTs(b.e); return ta < tb ? -1 : ta > tb ? 1 : (a.i - b.i); }); // 拷贝排序不改原数组；同毫秒稳定
+    const finiteEnd = Number.isFinite(endMs);
+    for (const { e } of ordered) {
+      const t = tsOf(e);
+      const beforeEnd = Number.isFinite(t) && t <= endMs;
+      if (finiteEnd && !beforeEnd) continue; // 晚于 dayEnd 或 occurred_at 非法（NaN）的事件不改写截至 dayEnd 的历史链
+      const id = e.node_id;
+      let h = histInfo.get(id);
+      if (!h) { h = { title: e.payload?.title || '', parent_id: e.parent_id || null }; histInfo.set(id, h); }
+      if (typeof e.parent_id === 'string' && e.parent_id) eventParent.set(id, e.parent_id);
+
+      if (e.type === 'node.created') {
+        if (!createdSeen.has(id)) {
+          createdSeen.add(id);
+          if (!h.title && e.payload?.title) h.title = e.payload.title;
           if (!h.parent_id) h.parent_id = e.parent_id || null;
-          if (e.payload?.title) h.title = e.payload.title;
-        } else histInfo.set(e.node_id, { title: e.payload?.title || '', parent_id: e.parent_id || null });
+        }
+      } else if (e.type === 'node.moved') {
+        h.parent_id = e.parent_id || null; // 移到顶层（parent_id:null）也必须清掉旧父链
+        if (e.parent_id) eventParent.set(id, e.parent_id); else eventParent.delete(id);
+      } else if (e.type === 'node.deleted') {
+        if (beforeEnd) deletedIds.add(id);
+        if (!h.parent_id && e.parent_id) h.parent_id = e.parent_id;
+        if (e.payload?.title) h.title = e.payload.title;
+      } else {
+        if (!h.parent_id && typeof e.parent_id === 'string' && e.parent_id) h.parent_id = e.parent_id;
       }
+      if (e.type === 'node.renamed' && e.payload?.to) h.title = e.payload.to;
     }
-    function isDeletedByDayEnd(nodeId, parentId) { // 自身或任一历史祖先在当日末前被删除即视为已删
+
+    // 当前存活树父链（roots 传入时优先按当前树判活，不被历史旧父链误判）
+    const liveParent = new Map();
+    const hasLiveTree = Array.isArray(roots);
+    if (hasLiveTree) {
+      (function walkLive(list, pid, ancestors) {
+        for (const n of asArray(list)) {
+          if (!n || typeof n !== 'object' || !n.id || ancestors.has(n)) continue;
+          liveParent.set(n.id, pid);
+          const next = new Set(ancestors); next.add(n);
+          walkLive(n.children, n.id, next);
+        }
+      })(roots, null, new Set());
+    }
+
+    function isDeletedByDayEnd(nodeId, parentId) { // 自身或任一祖先在当日末前被删除即视为已删
+      if (!nodeId) return false;
+      if (hasLiveTree && liveParent.has(nodeId)) { // 当前存活树节点：只沿当前树父链向上查
+        const seen = new Set();
+        let cur = nodeId;
+        while (cur && !seen.has(cur)) {
+          seen.add(cur);
+          if (deletedIds.has(cur)) return true;
+          cur = liveParent.get(cur) || null;
+        }
+        return false;
+      }
       const seen = new Set();
-      let cur = nodeId || null, first = true;
+      let cur = nodeId, first = true;
       while (cur && !seen.has(cur)) {
         seen.add(cur);
         if (deletedIds.has(cur)) return true;
         const h = histInfo.get(cur);
-        let next = h && h.parent_id ? h.parent_id : null;
-        if (!next && first) next = parentId || null; // 缺 node.created 历史时回退事件自带 parent_id
+        let next = (h && h.parent_id) || eventParent.get(cur) || null;
+        if (!next && first) next = parentId || null; // 缺历史父链时回退调用方给的 parent_id
         first = false;
         cur = next;
       }
@@ -618,6 +710,14 @@ const Core = (() => {
       occurred_at: seg.occurred_at, nodeArchived: seg.nodeArchived, _at: seg.at,
     };
   }
+  function maxSourceAt(list) { // 循环求最大值（防超大数组展开栈溢出），忽略非有限 _at 防 NaN 污染
+    let mx = 0;
+    for (const s of asArray(list)) {
+      const v = s && s._at;
+      if (Number.isFinite(v) && v > mx) mx = v;
+    }
+    return mx;
+  }
   function sortSourcesDesc(sources) {
     return sources.sort((a, b) => (b._at - a._at) || (a.eventId || '').localeCompare(b.eventId || '')).map((s) => {
       const { _at, ...rest } = s; return rest;
@@ -648,7 +748,7 @@ const Core = (() => {
         label: shortNamesForRefs([it._poolEnt], pool)[0] || it.url,
         count: sources.length,
         sources,
-        lastAt: sources.length ? Math.max(...it._rawSources.map((s) => s._at)) : 0,
+        lastAt: maxSourceAt(it._rawSources),
       };
     });
     return out.sort((a, b) => b.lastAt - a.lastAt);
@@ -665,7 +765,7 @@ const Core = (() => {
     }
     return [...byToken.values()].map((it) => {
       const sources = sortSourcesDesc(it._rawSources);
-      const lastAt = it._rawSources.length ? Math.max(...it._rawSources.map((s) => s._at)) : 0;
+      const lastAt = maxSourceAt(it._rawSources);
       return { token: it.token, label: it.label, count: sources.length, sources, lastAt };
     }).sort((a, b) => b.lastAt - a.lastAt || b.count - a.count || a.token.localeCompare(b.token, 'zh'));
   }
@@ -769,7 +869,7 @@ const Core = (() => {
     const evs = dayUserEvents(logs, day);
     const idx = buildIndex(roots);
     /* 与快照/动态同口径：截至当日末已删除（含祖先已删）的节点不进快照，其残留备注/状态也不计入语义统计 */
-    const delCtx = buildDeletionContext(logs, end);
+    const delCtx = buildDeletionContext(logs, end, roots);
     const cntEvs = evs.filter((e) => !delCtx.isDeletedByDayEnd(e.node_id, e.parent_id) && e.type !== 'node.deleted');
     const newProjects = cntEvs.filter((e) => e.type === 'node.created' && !e.parent_id).length;
     const advancedIds = new Set(cntEvs
@@ -809,7 +909,7 @@ const Core = (() => {
       evsByNode.get(e.node_id).push(e);
     }
     /* 删除以删除为界：截至当日末已删除（含祖先已删）的节点不再进入快照 */
-    const delCtx = buildDeletionContext(eventLog, end);
+    const delCtx = buildDeletionContext(eventLog, end, data.roots);
 
     /* 立项合并（仅展示层）：顶层 node.created 后窗口内的直接子级创建 → planned_subitems（过滤截至当日末已删的子/父） */
     const plannedOf = new Map(); // parent id → [子 node.created 事件]
@@ -951,7 +1051,7 @@ const Core = (() => {
     /* 已删除节点的历史信息（标题/父链）：供次日才删除的节点保留当日正常历史标题/归属；
        当日末前已删除的节点（含被删子树根的后代）生前事件不进动态流，只保留 node.deleted 删除留痕 */
     const dayEnd = dayEndMs(day);
-    const delCtx = buildDeletionContext(eventLog, dayEnd);
+    const delCtx = buildDeletionContext(eventLog, dayEnd, data.roots);
     const { histInfo, deletedIds } = delCtx;
     const isDeletedByDayEnd = delCtx.isDeletedByDayEnd;
 
@@ -997,9 +1097,18 @@ const Core = (() => {
       let nodeTitle, path, rootId, alive = true;
       if (e.type === 'node.deleted') {
         nodeTitle = e.payload.title || '(已删除)';
-        const pEnt = e.parent_id ? idx.get(e.parent_id) : null;
-        path = pEnt ? pEnt.pathTitles : [];
-        rootId = pEnt ? pEnt.rootId : 'ghost:' + e.node_id;
+        const loc = locateGhost(e.parent_id); // 与下方 else 分支一致：优先存活祖先列，其次同一已删主根列
+        if (loc.liveEnt) {
+          rootId = loc.liveEnt.rootId;
+          path = loc.liveEnt.pathTitles;
+        } else if (loc.topDelId) {
+          rootId = 'ghost:' + loc.topDelId;
+          path = loc.topDelTitle ? [loc.topDelTitle] : [];
+        } else {
+          rootId = 'ghost:' + (e.parent_id || e.node_id);
+          const hp = e.parent_id ? histInfo.get(e.parent_id) : null;
+          path = hp && hp.title ? [hp.title] : [];
+        }
         alive = false;
       } else if (ent) {
         nodeTitle = ent.node.title;

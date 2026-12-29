@@ -385,7 +385,20 @@ function save() {
 // 卸载/刷新前把还挂在防抖上的改动立刻落盘（尽力而为的兜底）
 window.addEventListener('beforeunload', () => {
   if (isWriteLocked()) return;
-  if (App._saveTimer) { saveNow(); }
+  if (!App._saveTimer) return;
+  App._noteTextCache = null;
+  if (window.api && typeof window.api.saveDataSync === 'function') {
+    clearTimeout(App._saveTimer);
+    App._saveTimer = null;
+    try {
+      const ok = window.api.saveDataSync(App.state);
+      if (ok === false) console.error('[迹序] beforeunload 同步保存失败：返回 false');
+    } catch (e) {
+      console.error('[迹序] beforeunload 同步保存异常：', e);
+    }
+  } else {
+    saveNow();
+  }
 });
 
 /* ---------- 事件日志（M1：扁平 eventLog，spec §2.3）----------
@@ -480,7 +493,7 @@ function autoStartByActivity(node, ownTrigger) {
 function reconcileAutoStartParents() {
   if (App._restoring || App.view === 'archived') return 0;
   let changed = 0;
-  const hasStartedDesc = (n) => (n.children || []).some((c) => c.status === 'doing' || c.status === 'done' || hasStartedDesc(c));
+  const hasStartedDesc = (n) => (n.children || []).some((c) => !!c && (c.status === 'doing' || c.status === 'done' || hasStartedDesc(c)));
   (function walk(list) {
     for (const n of list || []) {
       if (n.status === 'todo' && n.status_source !== 'user' && !isInArchivedTree(n) && hasStartedDesc(n)) {
@@ -574,6 +587,7 @@ function moveNode(dragId, targetId, mode) {
   const d = depthOf(dE.node);
   if (mode === 'into') { if (tE.level + d > 3) return false; }
   else if (tE.level + d - 1 > 3) return false;
+  const oldParentId = dE.parent ? dE.parent.id : null;
   const node = detach(dragId);
   if (!node) return false;
   let arr, idx;
@@ -588,7 +602,12 @@ function moveNode(dragId, targetId, mode) {
     if (mode === 'after') idx++;
   }
   arr.splice(Math.min(idx, arr.length), 0, node);
-  buildIndex(); save(); refresh(); if (Detail.taskId === node.id) Detail.render(node);
+  buildIndex();
+  const newParentId = node.parentId || null;
+  if (oldParentId !== newParentId) {
+    logEvent('node.moved', node.id, newParentId, { from: oldParentId, to: newParentId }, { origin: 'system' });
+  }
+  save(); refresh(); if (Detail.taskId === node.id) Detail.render(node);
   return true;
 }
 function detach(id) {
@@ -620,8 +639,10 @@ function createTask(title, priority, dueDate) {
   logEvent('node.created', t.id, null, { title, ...(dueDate ? { due_at: dueDate } : {}) }); // R1：创建只发一条 user 事件
   App.state.roots.unshift(t);
   buildIndex();
-  App.selectedId = t.id;
-  save(); refresh(); Detail.render(t);
+  const shown = visibleRoots().some((r) => r && r.id === t.id);
+  if (shown) App.selectedId = t.id;
+  save(); refresh();
+  if (shown) Detail.render(t);
   return t;
 }
 
@@ -638,6 +659,10 @@ function createChild(parentId, title) {
   logEvent('node.created', c.id, p.id, { title: c.title }); // R1：不再向父项发结构回声
   p.children.push(c);
   buildIndex(); save(); refresh();
+  const rowVisible = Array.isArray(p.children) && visibleKids(p).some((k) => k && k.id === c.id);
+  if (!rowVisible) {
+    toast('已添加分项，当前筛选/今日视图暂不显示（可清除筛选或调整今日不做设置查看）');
+  }
   return c;
 }
 
@@ -694,7 +719,8 @@ function setArchive(id, arch) {
     toast(arch ? '已归档' : '已移出归档');
   };
   if (arch && t.status !== 'done') {
-    uiConfirm(`「${t.title}」尚未标记完成，确定要归档吗？`, { okText: '归档' }).then((ok) => { if (ok) apply(); });
+    const msg = t.status === 'dropped' ? `「${t.title}」已标记放弃，确定要归档吗？` : `「${t.title}」尚未标记完成，确定要归档吗？`;
+    uiConfirm(msg, { okText: '归档' }).then((ok) => { if (ok) apply(); });
   } else apply();
 }
 
@@ -707,10 +733,10 @@ function deleteNode(id) {
   (function collect(n) { ids.add(n.id); (n.children || []).forEach(collect); })(e.node);
   if (typeof Detail !== 'undefined' && typeof Detail.pruneDraftsForTasks === 'function') Detail.pruneDraftsForTasks(ids);
   const desc = countDesc(e.node);
+  const attEvs = [];
   App.state.eventLog.forEach((ev) => {
     if (ev.type === 'attachment.added' && ids.has(ev.node_id) && ev.payload.stored_name && !ev.payload.gone) {
-      window.api.deleteAttachment(ev.payload.stored_name);
-      ev.payload.gone = true;
+      attEvs.push(ev);
     }
   });
   const arr = siblingArr(e.parent);
@@ -720,6 +746,27 @@ function deleteNode(id) {
   if (i >= 0) arr.splice(i, 1);
   if (App.selectedId === id) { App.selectedId = null; Detail.close(); renderList(); }
   buildIndex(); saveNow(); refresh(); toast('已删除');
+  if (attEvs.length) {
+    // 同步发起 deleteAttachment（兼容 mock 立即记录与真实异步 IPC），按真实结果回填 payload.gone
+    const tasks = attEvs.map((ev) => {
+      if (!window.api || typeof window.api.deleteAttachment !== 'function') return Promise.resolve({ ev, ok: false });
+      try {
+        return Promise.resolve(window.api.deleteAttachment(ev.payload.stored_name))
+          .then((r) => ({ ev, ok: r !== false }), () => ({ ev, ok: false }));
+      } catch (_) {
+        return Promise.resolve({ ev, ok: false });
+      }
+    });
+    Promise.all(tasks).then((results) => {
+      let failCount = 0;
+      results.forEach((r) => {
+        if (r.ok) r.ev.payload.gone = true;
+        else failCount++;
+      });
+      save();
+      if (failCount > 0) toast(`事项已删除，其中 ${failCount} 个附件文件未能删除（可能被占用），文件仍保留在磁盘`);
+    }).catch(() => {});
+  }
 }
 
 /* ---------- 今日视图：移出 / 加入 ---------- */
@@ -729,7 +776,9 @@ function todaySkip(id) {
   const n = getTask(id); if (!n) return;
   n.todaySkip = todayStr();
   save(); refresh();
-  toast('已移出今日视图（仅今天，明天自动回来），也可在「进行中」右键重新加入');
+  toast(todayShow(n)
+    ? '已设为今日不做；因仍含显示中的子项，作为上下文保留在今日视图'
+    : '已移出今日视图（仅今天，明天自动回来），也可在「进行中」右键重新加入');
 }
 
 function todayAdd(id) {
@@ -759,6 +808,7 @@ function bindContextMenu() {
     const n = getTask(row.dataset.id); if (!n) return;
     const items = [];
     if (App.view === 'today' && inTodaySet(n)) items.push({ act: 'today-skip', label: '🚫 今日不做（移出今日视图）' });
+    if (App.view === 'today' && !inTodaySet(n) && todayShow(n)) items.push({ act: 'today-add', label: n.todaySkip === todayStr() ? '☀ 取消「今日不做」' : '☀ 加入今日事项' });
     if (App.view === 'active') items.push({ act: 'today-add', label: '☀ 加入今日事项' });
     if (!items.length) return;
     ctx.innerHTML = items.map((i) =>
@@ -809,10 +859,12 @@ function todaySearchMatch(n) {
 }
 /* ---------- 今日视图：默认所有未完成事项，可用「今日不做」移出 ---------- */
 function computeTodayFlags() {
+  const day = todayStr();
+  App._todayFlagsDay = day;
   App._todayAncSkip = new Map(); // id -> 今日不做有效判定（自身或祖先 skip，且未被自身当日 pin 豁免）
   function walk(n, ancSkip) {
-    const ownSkip = n.todaySkip === todayStr();
-    const s = ownSkip || (ancSkip && n.todayPin !== todayStr());
+    const ownSkip = n.todaySkip === day;
+    const s = ownSkip || (ancSkip && n.todayPin !== day);
     App._todayAncSkip.set(n.id, s);
     // 祖先 skip 链不因中间节点的 pin 而中断：todayPin 只豁免自身，子项需各自 pin，兄弟也不受影响
     for (const c of n.children) walk(c, ancSkip || ownSkip);
@@ -828,14 +880,19 @@ function abortedToday(n) {
 }
 /* 属于今日集合：未归档、未完成未放弃（或当日完成/当日放弃）、自身及祖先今天均未“今日不做” */
 function inTodaySet(n) {
-  return !isInArchivedTree(n) && n.todaySkip !== todayStr() && !(App._todayAncSkip && App._todayAncSkip.get(n.id))
+  if (!n) return false;
+  const d = todayStr();
+  if (!App._todayAncSkip || App._todayFlagsDay !== d) computeTodayFlags();
+  return !isInArchivedTree(n) && n.todaySkip !== d && !App._todayAncSkip.get(n.id)
     && (n.status === 'todo' || n.status === 'doing' || n.status === 'waiting' || doneToday(n) || abortedToday(n));
 }
 /* 是否渲染：自身或子孙在今日集合（已完成父项作为上下文展示） */
 function todayShow(n) { return inTodaySet(n) || n.children.some(todayShow); }
+/* 标签收集/匹配子级口径与当前视图可见子树对齐：非归档跳过 archived 子树，今日跳过 !todayShow 子树 */
+function tagChildInView(c) { if (!c) return false; if (App.view === 'archived') return true; if (c.archived) return false; return App.view === 'today' ? todayShow(c) : true; }
 /* 自身或子孙含指定标签 */
 function subtreeHasTag(n, tag) {
-  return (n.tags || []).includes(tag) || n.children.some((c) => subtreeHasTag(c, tag));
+  return (n.tags || []).includes(tag) || (n.children || []).some((c) => tagChildInView(c) && subtreeHasTag(c, tag));
 }
 /* 当前视图生效中的标签筛选（动态视图无标签筛选，恒为 null） */
 const viewTag = () => App.tagFilter[App.view] || null;
@@ -977,7 +1034,7 @@ function viewTagNodes() {
    'inline' = 今日/进行中并入分组标题行（与「今日相关/进行中 · N」同行，无标签字样） */
 function collectTagNames(nodes) {
   const names = new Set();
-  const collect = (n) => { for (const t of n.tags || []) names.add(t); (n.children || []).forEach(collect); };
+  const collect = (n) => { for (const t of n.tags || []) names.add(t); (n.children || []).filter(tagChildInView).forEach(collect); };
   nodes.forEach(collect); // 分项打的标签也收入（与筛选的子树口径一致）
   return names;
 }
@@ -1258,6 +1315,27 @@ function destroyEntityGraph() {
   }
 }
 
+/* 图谱家族自动勾选纯判定：新关联家族、或孤点开关开启时新出现的孤点家族 */
+function shouldAutoIncludeEgFamily({ famHasRel, newFamily, newOrphanFamily, orphanOn }) {
+  return !!((famHasRel && newFamily) || (!famHasRel && orphanOn && newOrphanFamily));
+}
+/* 由已知根集合与家族清单计算需补充勾选的成员 id（挂载恢复与 refreshData 共用；不覆盖用户手动取消的旧孤点） */
+function egAutoIncludeIds(families, { knownRootIds, prevRelatedRootIds = null, orphanOn = true, onMount = false } = {}) {
+  const known = knownRootIds instanceof Set ? knownRootIds : new Set(knownRootIds || []);
+  const prevRel = prevRelatedRootIds ? (prevRelatedRootIds instanceof Set ? prevRelatedRootIds : new Set(prevRelatedRootIds)) : null;
+  const out = [];
+  for (const f of families || []) {
+    if (!f) continue;
+    const isKnown = known.has(f.rid);
+    const newFamily = onMount ? false : (!isKnown || !!(prevRel && !prevRel.has(f.rid)));
+    const newOrphanFamily = !isKnown;
+    if (shouldAutoIncludeEgFamily({ famHasRel: !!f.hasRel, newFamily, newOrphanFamily, orphanOn })) {
+      for (const id of (f.ids || [])) out.push(id);
+    }
+  }
+  return out;
+}
+
 function renderEntityGraph(rootEl, refs, mentions) {
   if (!rootEl || typeof cytoscape !== 'function') {
     if (rootEl) rootEl.innerHTML = '<div class="empty-hint">图谱引擎未加载（vendor/cytoscape 缺失）</div>';
@@ -1293,13 +1371,18 @@ function renderEntityGraph(rootEl, refs, mentions) {
   // 勾选集合：最小显示单元 = 根事项 + 其整棵树；树下任一事项有关联就整棵默认勾选。
   // 用户手动勾选结果会话内记忆，renderList/切换 Tab 不丢。
   const checkedIds = new Set();
+  const knownRootsSet = new Set(Array.isArray(App._egKnownRoots) ? App._egKnownRoots : []);
+  const initFams = buildFamilies();
   if (Array.isArray(App._egCheckedIds)) {
     const valid = new Set(allItems().map((n) => n.id));
     for (const id of App._egCheckedIds) if (valid.has(id)) checkedIds.add(id);
+    const entries = Array.from(initFams, ([rid, list]) => ({ rid, hasRel: famHasRel(list), ids: list.map((n) => n.id) }));
+    for (const id of egAutoIncludeIds(entries, { knownRootIds: knownRootsSet, orphanOn: state.orphan, onMount: true })) checkedIds.add(id);
   } else {
     // 默认勾选「有关联事项树 + 无关联孤点事项树」全部事项（「无关联事项孤点」默认勾选展示）
     for (const n of allItems()) checkedIds.add(n.id);
   }
+  App._egKnownRoots = Array.from(initFams.keys());
   const persistChecked = () => { App._egCheckedIds = Array.from(checkedIds); };
   persistChecked();
   // 「无关联事项孤点」= 整棵都没有 #链接/@人名 的独立树，开关也按整棵树联动
@@ -2743,12 +2826,15 @@ function renderEntityGraph(rootEl, refs, mentions) {
     baseById = new Map(baseNodes.map((n) => [n.id, n]));
     const valid = new Set(allItems().map((n) => n.id));
     for (const id of Array.from(checkedIds)) if (!valid.has(id)) checkedIds.delete(id);
-    // 新建或新变为有关联的根事项家族，按整棵树默认带入（用户已手动勾掉的既有关联家族不重新强塞）
-    for (const [rid, list] of buildFamilies()) {
-      if (famHasRel(list) && (!prevKnown.has(rid) || !prevRelatedFam.has(rid))) {
-        for (const n of list) checkedIds.add(n.id);
-      }
+    // 新建或新变为有关联的根事项家族，按整棵树默认带入；孤点开关开启时新出现的孤点家族也带入（用户已手动勾掉的旧家族不强塞）
+    const knownRootsSet = new Set(Array.isArray(App._egKnownRoots) ? App._egKnownRoots : []);
+    const nextFams = buildFamilies();
+    const entries = Array.from(nextFams, ([rid, list]) => ({ rid, hasRel: famHasRel(list), ids: list.map((n) => n.id) }));
+    for (const id of egAutoIncludeIds(entries, { knownRootIds: knownRootsSet, prevRelatedRootIds: prevRelatedFam, orphanOn: state.orphan, onMount: false })) {
+      checkedIds.add(id);
     }
+    for (const rid of nextFams.keys()) knownRootsSet.add(rid);
+    App._egKnownRoots = Array.from(knownRootsSet);
     persistChecked();
     syncSelectionState();
     renderPicker();
@@ -3038,6 +3124,8 @@ function renderPinboard() {
   const prev = document.getElementById('pin-input');
   const draft = App._pinDraft || '';
   const hadFocus = prev && document.activeElement === prev;
+  const selStart = hadFocus && prev && Number.isInteger(prev.selectionStart) ? prev.selectionStart : null;
+  const selEnd = hadFocus && prev && Number.isInteger(prev.selectionEnd) ? prev.selectionEnd : null;
   const pins = App.state.pinboard || [];
   // 输入框＝瀑布流第一张卡（Keep/Things 式“在哪输入就在哪落地”）：敲回车后新便签正好占住此位
   const inputCard = App._pinOpen ? `
@@ -3058,7 +3146,11 @@ function renderPinboard() {
   const inp = document.getElementById('pin-input');
   if (inp) {
     pinAutoGrow(inp); // 回填草稿时也按内容撑高
-    if (hadFocus) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    if (hadFocus) {
+      const start = selStart != null ? Math.max(0, Math.min(selStart, inp.value.length)) : inp.value.length;
+      const end = selEnd != null ? Math.min(Math.max(selEnd, start), inp.value.length) : start;
+      inp.focus(); try { inp.setSelectionRange(start, end); } catch (_) {}
+    }
   }
   layoutPinCols();
 }
@@ -3120,9 +3212,10 @@ function bindPinboard() {
     if (del) {
       if (isWriteLocked()) { toast('当前处于写保护状态，未删除附件'); return; }
       const pin = App.state.pinboard.find((x) => x.id === del.dataset.del);
-      if (pin && pin.file) window.api.deleteAttachment(pin.file.storedName); // 附件文件一并删除（storedName 唯一，无他处引用）
+      const delP = (pin && pin.file) ? (() => { try { return Promise.resolve(window.api.deleteAttachment(pin.file.storedName)); } catch (_) { return Promise.resolve(false); } })() : null; // 附件文件一并删除（storedName 唯一，无他处引用）
       App.state.pinboard = App.state.pinboard.filter((p) => p.id !== del.dataset.del);
       saveNow(); renderPinboard();
+      if (delP) delP.then((ok) => { if (ok === false) toast('便签已移除，但附件文件删除失败（可能被占用），文件仍保留在磁盘'); }).catch(() => { toast('便签已移除，但附件文件删除异常，文件仍保留在磁盘'); });
       return;
     }
     const dot = e.target.closest('[data-pcolor]');
@@ -3552,10 +3645,10 @@ async function generateSummary(day, force = false) {
 }
 
 function summaryBoxHtml(hasEvents) {
-  if (!hasEvents) return '';
   const day = App.digestDate, today = todayStr();
   const cfg = llmCfg();
   const sum = App.sums[day];
+  if (!hasEvents && !(sum != null || App._sumEdit === day || (App._sumDrafts && App._sumDrafts.has(day)))) return '';
   const st = App._sumState && App._sumState.day === day ? App._sumState : null;
   const head = `
     <div class="dg-sum-head">
@@ -3563,30 +3656,30 @@ function summaryBoxHtml(hasEvents) {
       ${cfg ? `<span class="dg-sum-src">· ${esc(cfg.source)}${cfg.model ? ' · ' + esc(cfg.model) : ''}</span>` : '<span class="dg-sum-src warn">· 未配置模型</span>'}
       <span style="flex:1"></span>
       <button class="dg-sum-btn" data-sum="cfg" title="配置模型 API">⚙</button>
-      ${sum != null ? `<button class="dg-sum-btn${App._sumEdit === day ? ' on' : ''}" data-sum="edit" title="手动编辑总结">✎</button>` : ''}
+      ${sum != null ? `<button class="dg-sum-btn${App._sumEdit === day ? ' on' : ''}" data-sum="edit" title="手动编辑总结">✎</button>` : '<button class="dg-sum-btn" data-sum="edit" title="手写总结">✎</button>'}
       ${sum != null ? '<button class="dg-sum-btn" data-sum="gen" title="重新生成">↻</button>' : ''}
       <button class="dg-sum-btn" data-sum="file" title="查看本地总结文件（summaries\日期.md）">📂</button>
       <button class="dg-sum-btn" data-sum="fold" title="${App._sumFold ? '展开' : '收起'}">${App._sumFold ? '▴' : '▾'}</button>
     </div>`;
   let body = '';
   if (!App._sumFold) {
-    if (App._sumEdit === day && sum != null) {
-      const draft = App._sumDrafts.has(day) ? App._sumDrafts.get(day) : sum; // 草稿优先（含用户清空的 ''）
+    if (App._sumEdit === day) {
+      const draft = App._sumDrafts.has(day) ? App._sumDrafts.get(day) : (sum != null ? sum : ''); // 草稿优先（含用户清空的 ''）
       body = `<div class="dg-sum-edit">
-        <textarea class="dg-sum-ta" data-day="${esc(day)}" spellcheck="false">${esc(draft)}</textarea>
+        <textarea class="dg-sum-ta" data-day="${esc(day)}" spellcheck="false">${esc(draft == null ? '' : draft)}</textarea>
         <div class="dg-sum-ebar">
-          <span class="dg-sum-hint">Ctrl+Enter 保存 · Esc 取消</span>
+          <span class="dg-sum-hint">Ctrl+Enter 保存 · Esc 取消${sum != null ? ' · 清空保存可删除' : ''}</span>
           <button class="dg-sum-btn" data-sum="edit-cancel">取消</button>
           <button class="dg-sum-btn primary" data-sum="edit-save">保存</button>
         </div>
       </div>`;
     }
     else if (st && st.status === 'loading') body = `<div class="dg-sum-body dim">正在生成当日总结…</div>`;
-    else if (st && st.status === 'noconf') body = `<div class="dg-sum-body dim">尚未配置模型 API。电脑上装有 CC-Switch 时会自动使用其当前配置的模型；也可点右侧 ⚙ 手动配置。<br><button class="dg-sum-btn primary" data-sum="cfg">⚙ 去配置</button></div>`;
+    else if (st && st.status === 'noconf') body = `<div class="dg-sum-body dim">尚未配置模型 API。电脑上装有 CC-Switch 时会自动使用其当前配置的模型；也可点右侧 ⚙ 手动配置。<br><button class="dg-sum-btn primary" data-sum="cfg">⚙ 去配置</button><button class="dg-sum-btn" data-sum="edit">手写总结</button></div>`;
     else if (st && st.status === 'error') body = `<div class="dg-sum-body dim">生成失败：${esc(st.msg || '')}<br><button class="dg-sum-btn primary" data-sum="gen">重试</button></div>`;
     else if (sum != null) body = `<div class="dg-sum-body">${esc(sum)}</div>`;
-    else if (day < today) body = `<div class="dg-sum-body dim">尚未生成当日总结。<button class="dg-sum-btn primary" data-sum="gen">立即生成</button></div>`;
-    else body = `<div class="dg-sum-body dim">今天结束后将自动生成当日总结，也可现在生成：<button class="dg-sum-btn primary" data-sum="gen">总结今天</button></div>`;
+    else if (day < today) body = `<div class="dg-sum-body dim">尚未生成当日总结。<button class="dg-sum-btn primary" data-sum="gen">立即生成</button><button class="dg-sum-btn" data-sum="edit">手写总结</button></div>`;
+    else body = `<div class="dg-sum-body dim">今天结束后将自动生成当日总结，也可现在生成：<button class="dg-sum-btn primary" data-sum="gen">总结今天</button><button class="dg-sum-btn" data-sum="edit">手写总结</button></div>`;
   }
   return `<div class="dg-sum">${head}${body}</div>`;
 }
@@ -3753,8 +3846,41 @@ async function saveSumEdit(day) {
   const key = (ta && ta.dataset.day) || App._sumEdit || day; // 以当前编辑框所属 day 为准，防切日串写
   if (!ta && !App._sumDrafts.has(key)) return;
   const text = (ta ? ta.value : App._sumDrafts.get(key) || '').replace(/\s+$/, ''); // 去尾部空白，保留内部换行
-  if (!text.trim()) { toast('内容为空，未保存（想删除总结可直接删除对应 md 文件）'); return; }
   if (isWriteLocked()) { toast('当前处于写保护状态，总结未保存（你的草稿已保留在编辑框中）'); return; }
+  if (!text.trim()) {
+    if (App.sums[key] == null) {
+      App._sumDrafts.delete(key);
+      if (App._sumEdit === key || !App._sumEdit) App._sumEdit = null;
+      renderDigest();
+      toast('内容为空，未保存');
+      return;
+    }
+    const confirmed = await Promise.resolve(uiConfirm(`确定清空并删除 ${key} 的总结吗？对应的 .md 文件将被删除。`, { okText: '删除', danger: true })).catch(() => false);
+    if (!confirmed) return; // 取消：保持编辑态与草稿
+    if (isWriteLocked()) { toast('当前处于写保护状态，总结未删除（你的草稿已保留在编辑框中）'); return; }
+    if (!window.api || typeof window.api.summaryDelete !== 'function') { toast('当前环境不支持删除总结文件'); return; }
+    const delMapHadKeyBefore = App._sumDrafts.has(key);
+    const delMapDraftBefore = App._sumDrafts.get(key);
+    const delOk = await Promise.resolve().then(() => window.api.summaryDelete(key)).then((r) => r !== false, () => false);
+    if (delOk) {
+      delete App.sums[key];
+      const delDraftChanged = App._sumDrafts.has(key) !== delMapHadKeyBefore || App._sumDrafts.get(key) !== delMapDraftBefore;
+      if (delDraftChanged) {
+        App._sumEdit = key;
+        toast('总结文件已删除，新输入的内容已保留为草稿');
+      } else {
+        App._sumDrafts.delete(key);
+        if (App._sumEdit === key || !App._sumEdit) App._sumEdit = null;
+        toast('已删除 ' + key + ' 总结');
+      }
+      App._sumTried.add(key); // 防 renderDigest 对过去日期立即重新自动生成刚删掉的总结
+      if (App._sumState && App._sumState.day === key) App._sumState = null;
+      renderDigest();
+    } else {
+      toast('删除总结失败，原文件仍保留');
+    }
+    return;
+  }
   // 比较 await 前后 _sumDrafts 同一数据源，精确捕捉 IPC 往返期间 input 监听写入的新草稿（不受 ta.value 程序化改动或去尾空白干扰）
   const mapHadKeyBefore = App._sumDrafts.has(key);
   const mapDraftBefore = App._sumDrafts.get(key);
@@ -4005,10 +4131,10 @@ function bindEvents() {
   const qaAdd = () => {
     const title = qaTitle.value.trim();
     if (!title) { qaTitle.focus(); return; }
-    createTask(title, document.getElementById('qa-priority').value, document.getElementById('qa-due').value);
+    const t = createTask(title, document.getElementById('qa-priority').value, document.getElementById('qa-due').value);
     qaTitle.value = ''; document.getElementById('qa-due').value = '';
     closeFab();
-    toast('已添加');
+    toast(t && visibleRoots().some((r) => r && r.id === t.id) ? '已添加' : '已添加，当前筛选条件下暂不显示（可清除筛选后查看）');
   };
   document.getElementById('fab').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -4075,11 +4201,12 @@ function normalizeLoadedStateInMemory() {
       if (!p.size) p.size = 'l';
     }
   }
+  App.state.roots = App.state.roots.filter((n) => n && typeof n === 'object');
   (function normTags(list, anc) {
     for (const n of (Array.isArray(list) ? list : [])) {
       if (!n || typeof n !== 'object' || anc.has(n)) continue;
       if (!Array.isArray(n.tags)) n.tags = [];
-      if (!Array.isArray(n.children)) n.children = [];
+      n.children = (Array.isArray(n.children) ? n.children : []).filter((c) => c && typeof c === 'object');
       const next = new Set(anc); next.add(n);
       normTags(n.children, next);
     }

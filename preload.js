@@ -3,6 +3,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('api', {
   loadData: () => ipcRenderer.invoke('data:load'),
   saveData: (data) => ipcRenderer.invoke('data:save', data),
+  // 关窗 beforeunload 时同步落盘，防止窗口销毁前异步消息未送达
+  saveDataSync: (data) => ipcRenderer.sendSync('data:saveSync', data),
   // M1 迁移前一次性备份 data.json.pre-migrate.bak（已存在则跳过）；{ unique:true } 生成唯一 repair 备份
   backupPreMigrate: (opts) => ipcRenderer.invoke('data:backupPreMigrate', opts),
   openDataDir: () => ipcRenderer.invoke('shell:openDataDir'),
@@ -27,6 +29,7 @@ contextBridge.exposeInMainWorld('api', {
   // 当日总结按日期存取（summaries\YYYY-MM-DD.md）
   summaryList: () => ipcRenderer.invoke('summary:list'),
   summaryWrite: (date, text) => ipcRenderer.invoke('summary:write', date, text),
+  summaryDelete: (date) => ipcRenderer.invoke('summary:delete', date),
   summaryReveal: (date) => ipcRenderer.invoke('summary:reveal', date),
   // 自绘标题栏颜色随主题更新
   setTitleBarOverlay: (color, symbolColor) =>

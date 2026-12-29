@@ -746,8 +746,13 @@ Detail.bind = function (taskId) {
       if (a === 'edit-time') { Detail.startTimeEdit(taskId, actEl.dataset.evid); return; }
       if (a === 'time-save' || a === 'time-cancel') { Detail.finishTimeEdit(t, a === 'time-save', actEl.dataset.evid); return; }
       if (a === 'hide') {
+        if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未修改隐藏状态'); return; }
         const ev = findEv(actEl.dataset.evid);
-        if (ev) { ev.hidden = true; save(); Detail.render(t); }
+        if (ev) {
+          const hadDraft = !!(Detail._noteDrafts && Detail._noteDrafts.has(ev.id));
+          ev.hidden = true; save(); Detail.render(t); // render 只读 _noteDrafts，不清草稿 Map
+          if (hadDraft) toast('备注已隐藏，未保存的草稿已保留（点「显示全部」后可继续编辑）');
+        }
         return;
       }
       if (a === 'del') {
@@ -756,12 +761,27 @@ Detail.bind = function (taskId) {
         const doDel = () => {
           if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未删除该条记录'); return; }
           const isFile = ev.type === 'attachment.added' && ev.payload.stored_name && !ev.payload.gone;
-          if (isFile) window.api.deleteAttachment(ev.payload.stored_name); // 附件文件一并删除（stored_name 全局唯一，无他处引用）
+          let delPromise = null, syncDelFail = false;
+          if (isFile) { // 附件文件一并删除（stored_name 全局唯一，无他处引用）
+            try {
+              const r = window.api.deleteAttachment(ev.payload.stored_name);
+              delPromise = Promise.resolve(r); // 兼容返回非 Promise 的 mock
+            } catch (_) { syncDelFail = true; }
+          }
           App.state.eventLog = App.state.eventLog.filter((x) => x.id !== ev.id);
           Detail._noteDrafts.delete(ev.id); Detail._timeDrafts.delete(ev.id); // 同步清理该事件草稿
           if (isFile) saveNow(); else save(); // 删物理文件立即落盘状态，防止崩溃留下破图引用
           Detail.render(t); refresh(); // refresh 同步行内 📎/🗎 角标与动态计数
-          toast('已删除');
+          if (syncDelFail) {
+            toast('记录已移除，但附件文件删除失败（可能被占用），文件仍保留在磁盘');
+          } else if (isFile && delPromise) {
+            toast('已删除');
+            delPromise
+              .then((ok) => { if (ok === false) toast('记录已移除，但附件文件删除失败（可能被占用），文件仍保留在磁盘'); })
+              .catch(() => { toast('记录已移除，但附件文件删除异常（可能被占用），文件仍保留在磁盘'); });
+          } else {
+            toast('已删除');
+          }
         };
         if (ev.type === 'attachment.added' && !ev.payload.gone) {
           uiConfirm(`删除节点产物「${ev.payload.name}」？\n附件文件将一并从磁盘删除。`, { okText: '删除', danger: true })
@@ -773,6 +793,7 @@ Detail.bind = function (taskId) {
         return;
       }
       if (a === 'unhide-all') {
+        if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未修改隐藏状态'); return; }
         nodeEvents(taskId).forEach((ev) => { ev.hidden = false; });
         save(); Detail.render(t);
         return;
@@ -806,7 +827,7 @@ Detail.bind = function (taskId) {
     if (e.key !== 'Enter' && e.key !== 'Escape') return;
     e.preventDefault(); e.stopPropagation();
     const ev = findEv(evid);
-    const task = (ev && getTask(ev.node_id)) || getTask(Detail.taskId) || { id: Detail.taskId };
+    const task = (ev && getTask(ev.node_id)) || getTask(Detail.taskId) || null;
     Detail.finishTimeEdit(task, e.key === 'Enter', evid);
   });
 
@@ -985,7 +1006,30 @@ Detail.finishTimeEdit = function (task, doSave, evid) {
     }
   }
   if (id) Detail._timeDrafts.delete(id);
-  if (task) Detail.render(task);
+  // 防御外部传入残缺 { id }：只渲染带 children 且在索引/roots 中可查到的完整节点
+  const lookupFullTask = (tid) => {
+    if (!tid) return null;
+    if (typeof getTask === 'function') {
+      const t = getTask(tid);
+      if (t && Array.isArray(t.children)) return t;
+    }
+    if (App.state && Array.isArray(App.state.roots)) {
+      const stack = App.state.roots.slice();
+      while (stack.length) {
+        const n = stack.pop();
+        if (n && n.id === tid) return Array.isArray(n.children) ? n : null;
+        if (n && Array.isArray(n.children)) stack.push(...n.children);
+      }
+    }
+    return null;
+  };
+  let target = (task && task.id && Array.isArray(task.children)) ? lookupFullTask(task.id) : null;
+  if (!target) target = lookupFullTask(Detail.taskId);
+  if (target) Detail.render(target);
+  else {
+    Detail.close();
+    toast('事项已不存在，已关闭详情，未重绘残缺对象');
+  }
 };
 
 /* ---------- 删除任务时批量清理草稿（app.js deleteNode 契约） ---------- */

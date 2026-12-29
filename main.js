@@ -104,7 +104,13 @@ async function loadData() {
     return { ok: false, error: { code: String((lastErr && lastErr.code) || 'READ_ERROR'), message, corruptBackupPath: b.path } };
   }
   try {
-    return { ok: true, data: JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    if (parsed === null) {
+      const b = copyDataFileUnique('corrupt');
+      const message = 'data.json 内容为 null，不是有效的数据对象，已按异常文件保护原文件' + (!b.path ? `（现场备份失败：${b.error}）` : '');
+      return { ok: false, error: { code: 'NULL_DATA_FILE', message, corruptBackupPath: b.path } };
+    }
+    return { ok: true, data: parsed };
   } catch (e) {
     const b = copyDataFileUnique('corrupt');
     let message = (e && e.message) || String(e);
@@ -534,6 +540,20 @@ if (gotSingleInstanceLock) app.whenReady().then(() => {
     saveData(data);
     return true;
   });
+  // 关窗 beforeunload 同步落盘：必须同步消费并赋 returnValue，避免渲染端 sendSync 卡死
+  if (typeof ipcMain.on === 'function') ipcMain.on('data:saveSync', (event, data) => {
+    if (!(data !== null && typeof data === 'object' && !Array.isArray(data) && Array.isArray(data.roots) && Array.isArray(data.eventLog))) {
+      event.returnValue = false;
+      return;
+    }
+    try {
+      saveData(data);
+      event.returnValue = true;
+    } catch (err) {
+      console.error('[迹序] data:saveSync 写入失败：', err);
+      event.returnValue = false;
+    }
+  });
   // M1 事件日志迁移前的一次性备份：默认 data.json.pre-migrate.bak；opts.unique 时生成唯一 repair 备份
   ipcMain.handle('data:backupPreMigrate', (_e, opts) => {
     try {
@@ -609,6 +629,15 @@ if (gotSingleInstanceLock) app.whenReady().then(() => {
       fs.writeFileSync(tmp, String(text), 'utf-8');
       fs.renameSync(tmp, file); // 与 data.json 同款原子写入
       return true;
+    } catch (e) { return false; }
+  });
+  ipcMain.handle('summary:delete', (_e, date) => {
+    if (_backupRunning) return false; // 与 summary:write 一致：备份/恢复临界期拒绝删总结文件
+    if (!SAFE_DATE.test(String(date))) return false;
+    try {
+      const file = path.join(SUM_DIR(), `${date}.md`);
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+      return true; // 文件本就不存在也视为删除成功（幂等）
     } catch (e) { return false; }
   });
   ipcMain.handle('summary:reveal', (_e, date) => {
