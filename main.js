@@ -82,6 +82,8 @@ function copyDataFileUnique(tag) {
 }
 const TRANSIENT_READ_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN']);
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+function stripBomStr(raw) { const s = String(raw); return s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s; }
+function parseJsonStripBom(raw) { return JSON.parse(stripBomStr(raw)); }
 async function loadData() {
   let raw, lastErr = null;
   // 启动瞬间可能撞上上一实例刚退出或杀毒软件扫描造成的短暂文件占用：仅对瞬时锁做非阻塞有界重试
@@ -104,7 +106,7 @@ async function loadData() {
     return { ok: false, error: { code: String((lastErr && lastErr.code) || 'READ_ERROR'), message, corruptBackupPath: b.path } };
   }
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = parseJsonStripBom(raw);
     if (parsed === null) {
       const b = copyDataFileUnique('corrupt');
       const message = 'data.json 内容为 null，不是有效的数据对象，已按异常文件保护原文件' + (!b.path ? `（现场备份失败：${b.error}）` : '');
@@ -220,7 +222,7 @@ function writeFullSnapshotSync(folderName, opts = {}) {
     if (!allowInvalidDataJson) {
       if (!dataBuf) throw new Error('data.json 不存在，已取消备份');
       let parsed = null;
-      try { parsed = JSON.parse(dataBuf.toString('utf-8')); } catch (e) { throw new Error('data.json 不是合法 JSON，已取消备份'); }
+      try { parsed = parseJsonStripBom(dataBuf.toString('utf-8')); } catch (e) { throw new Error('data.json 不是合法 JSON，已取消备份'); }
       if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.roots) && !Array.isArray(parsed.tasks))) {
         throw new Error('data.json 结构不完整（缺少有效的 roots/tasks 数组），已取消备份');
       }
@@ -320,7 +322,7 @@ function restoreFromBackup(id) {
   try {
     if (!fs.existsSync(path.join(srcDir, 'data.json'))) throw new Error('所选备份中缺少 data.json');
     const srcDataRaw = fs.readFileSync(path.join(srcDir, 'data.json'), 'utf-8');
-    const parsed = JSON.parse(srcDataRaw);
+    const parsed = parseJsonStripBom(srcDataRaw);
     if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.roots) && !Array.isArray(parsed.tasks))) throw new Error('备份 data.json 结构不完整，已取消恢复');
 
     // 1) 恢复前保险存档（线上无 data.json 时也完整存档 settings/attachments/summaries；存档失败则中止恢复，保护现场）
@@ -344,7 +346,7 @@ function restoreFromBackup(id) {
         if (ent.isFile()) preSummaryNames.add(ent.name);
       }
     } catch (e) { /* summaries 目录不存在视为空 */ }
-    fs.writeFileSync(tmpData, srcDataRaw, 'utf-8'); // 写盘失败在此暴露（线上附属文件尚未改动）
+    fs.writeFileSync(tmpData, stripBomStr(srcDataRaw), 'utf-8'); // 写盘失败在此暴露（线上附属文件尚未改动）
 
     // 2) 附件与总结：先恢复附属文件（同名覆盖；备份之后新增的线上附件保留在磁盘上，不删）
     step2Started = true;
@@ -395,16 +397,25 @@ function restoreFromBackup(id) {
       copySubdirReadOnly(path.join(snapDir, 'attachments'), ATTACH_DIR(), rbStats);
       copySubdirReadOnly(path.join(snapDir, 'summaries'), SUM_DIR(), rbStats);
     });
-    // 清理第 2 步从备份新拷入的 summary：逐个独立容错，同名目录/占用文件不影响其余回滚项
+    // 清理第 2 步从备份新拷入的 summary：逐个独立容错并记入 rollbackError；同名目录跳过不删
     try {
       const srcSumm = path.join(srcDir, 'summaries');
       if (fs.existsSync(srcSumm)) {
         for (const ent of fs.readdirSync(srcSumm, { withFileTypes: true })) {
           if (!ent.isFile() || !ent.name.endsWith('.md') || preSummaryNames.has(ent.name)) continue;
-          try { safeUnlinkFile(path.join(SUM_DIR(), ent.name)); } catch (_) {}
+          rbStep(() => {
+            const fp = path.join(SUM_DIR(), ent.name);
+            try {
+              if (fs.existsSync(fp) && fs.statSync(fp).isFile()) fs.unlinkSync(fp);
+            } catch (re) {
+              if (!re || re.code !== 'ENOENT') throw re;
+            }
+          });
         }
       }
-    } catch (_) {}
+    } catch (re) {
+      if (re && re.code !== 'ENOENT' && !rollbackError) rollbackError = (re && re.message) || String(re);
+    }
     safeUnlinkFile(tmpData);
     safeUnlinkFile(tmpRollbackData);
     safeUnlinkFile(tmpSettings);
@@ -585,7 +596,8 @@ if (gotSingleInstanceLock) app.whenReady().then(() => {
     shell.showItemInFolder(path.join(ATTACH_DIR(), path.basename(String(storedName))));
   });
   ipcMain.handle('file:deleteAttachment', (_e, storedName) => {
-    try { fs.unlinkSync(path.join(ATTACH_DIR(), path.basename(String(storedName)))); return true; } catch (e) { return false; }
+    if (!storedName) return false;
+    try { fs.unlinkSync(path.join(ATTACH_DIR(), path.basename(String(storedName)))); return true; } catch (e) { return !!(e && e.code === 'ENOENT'); }
   });
   ipcMain.handle('win:titleBar', (e, { color, symbolColor }) => {
     try {
@@ -680,8 +692,7 @@ if (gotSingleInstanceLock) app.whenReady().then(() => {
     try {
       const file = SETTINGS_FILE();
       if (!base || !key) { // 清空 = 删除配置文件，恢复自动检测
-        try { fs.unlinkSync(file); } catch (e) { /* 本就不存在 */ }
-        return { ok: true };
+        try { fs.unlinkSync(file); return { ok: true }; } catch (e) { if (e && e.code === 'ENOENT') return { ok: true }; return { error: (e && e.message) || String(e) }; }
       }
       const tmp = file + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify({

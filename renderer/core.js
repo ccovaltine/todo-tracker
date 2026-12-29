@@ -196,6 +196,9 @@ const Core = (() => {
       /* 1) 事件映射（时间序），同时顺带仿真工作流状态 */
       let sim = null; // null = 尚无状态事件，基线未知
       const subPairs = []; // { ts, title }：父项上的 subtask-add，稍后与子节点 created 回声按时间配对
+      const delItems = [];
+      const unmatchedGhosts = [];
+      let migOrder = 0;
       for (const ev of oldEvents) {
         const text = String(ev.text || '');
         switch (ev.type) {
@@ -208,14 +211,16 @@ const Core = (() => {
             break;
           case 'subtask-add': { // 父项视角「添加分项：X」→ 子节点的 node.created（R1：一条 user 事件）
             const title = unesc(text.replace(/^添加分项：/, ''));
-            subPairs.push({ ts: ev.ts, title, ev });
+            subPairs.push({ ts: ev.ts, tsResolved: curTsMap.get(ev), title, ev });
             break;
           }
           case 'subtask-del': { // 父项留痕 → node.deleted 挂被删子树根（旧数据无其 ID，用合成 id）
             const m = text.match(/^删除分项：(.*?)(?:（含 (\d+) 个子分项）)?$/);
             const title = unesc(m ? m[1] : text.replace(/^删除分项：/, ''));
-            out.push(mk(ev, 'node.deleted', 'user', { title, descendant_count: m && m[2] ? Number(m[2]) : 0 },
-              { node_id: 'del_' + (ev.id || uid()), parent_id: node.id }));
+            const delEvObj = mk(ev, 'node.deleted', 'user', { title, descendant_count: m && m[2] ? Number(m[2]) : 0 },
+              { node_id: 'del_' + (ev.id || uid()), parent_id: node.id });
+            out.push(delEvObj);
+            delItems.push({ evObj: delEvObj, title, tsResolved: curTsMap.get(ev), order: migOrder++ });
             break;
           }
           case 'created': {
@@ -318,7 +323,15 @@ const Core = (() => {
         const childId = child ? child.id : 'ghost_' + uid();
         out.push(mk(sp.ev, 'node.created', 'user', { title: sp.title, ...(child ? {} : { parent_title: node.title }) },
           { node_id: childId, parent_id: node.id }));
-        if (!child) warnings.push(`「添加分项：${sp.title}」未找到对应子节点（${node.title}）`);
+        if (!child) unmatchedGhosts.push({ ghostId: childId, title: sp.title, tsResolved: sp.tsResolved, used: false });
+      }
+      delItems.sort((a, b) => (a.tsResolved - b.tsResolved) || (a.order - b.order));
+      for (const d of delItems) {
+        const g = unmatchedGhosts.find((x) => !x.used && x.title === d.title && x.tsResolved <= d.tsResolved);
+        if (g) { d.evObj.node_id = g.ghostId; g.used = true; }
+      }
+      for (const g of unmatchedGhosts) {
+        if (!g.used) warnings.push(`「添加分项：${g.title}」未找到对应子节点（${node.title}）`);
       }
 
       /* 3) 节点字段迁移：终态回填优先级 = 状态事件仿真 > completed/aborted 布尔 > 有无备注 */
@@ -435,6 +448,7 @@ const Core = (() => {
     const histInfo = new Map();   // node_id -> { title, parent_id }（仅应用截至 dayEnd 的事件）
     const deletedIds = new Set(); // 截至 dayEnd 已直接删除的根节点 ID
     const createdSeen = new Set(); // 截至 dayEnd 已见正式 node.created 的节点
+    const parentKnown = new Set();
     const eventParent = new Map(); // node_id -> 历史事件中出现的非空父 id（histInfo 缺链时回退）
     const evTs = (e) => { const t = tsOf(e); return Number.isFinite(t) ? t : Infinity; };
     const ordered = logs.filter((e) => e && e.node_id).map((e, i) => ({ e, i }))
@@ -450,12 +464,14 @@ const Core = (() => {
       if (typeof e.parent_id === 'string' && e.parent_id) eventParent.set(id, e.parent_id);
 
       if (e.type === 'node.created') {
+        parentKnown.add(id);
         if (!createdSeen.has(id)) {
           createdSeen.add(id);
           if (!h.title && e.payload?.title) h.title = e.payload.title;
           if (!h.parent_id) h.parent_id = e.parent_id || null;
         }
       } else if (e.type === 'node.moved') {
+        parentKnown.add(id);
         h.parent_id = e.parent_id || null; // 移到顶层（parent_id:null）也必须清掉旧父链
         if (e.parent_id) eventParent.set(id, e.parent_id); else eventParent.delete(id);
       } else if (e.type === 'node.deleted') {
@@ -501,7 +517,7 @@ const Core = (() => {
         if (deletedIds.has(cur)) return true;
         const h = histInfo.get(cur);
         let next = (h && h.parent_id) || eventParent.get(cur) || null;
-        if (!next && first) next = parentId || null; // 缺历史父链时回退调用方给的 parent_id
+        if (!next && first && !parentKnown.has(cur)) next = parentId || null; // 缺历史父链时回退调用方给的 parent_id
         first = false;
         cur = next;
       }

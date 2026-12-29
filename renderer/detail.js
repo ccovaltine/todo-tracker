@@ -18,6 +18,26 @@ const evShowable = (ev) => (ev.origin === 'user' || App.state.settings.tlEcho) &
 function detailWriteLocked() { return typeof isWriteLocked === 'function' && isWriteLocked(); }
 function detailLockToast(msg) { if (typeof toast === 'function') toast(msg); }
 
+const STATUS_LABELS = { todo: '未开始', doing: '进行中', waiting: '等待外部', done: '已完成', dropped: '已放弃' };
+
+/* 推断状态确认 pill HTML：模板渲染与原位新增共用同一份标记 */
+function statusInferHtml(node) {
+  const infer = node.status_source === 'backfill' && (node.status === 'todo' || node.status === 'doing');
+  return infer ? '<span class="d-status-infer" id="d-status-infer">推断状态，请确认<button type="button" class="d-infer-ok" id="d-status-confirm" title="确认当前状态无误（不修改状态值）">确认</button></span>' : '';
+}
+
+/* 推断状态「确认」按钮绑定：Detail.bind 与原位新增共用（onclick 赋值幂等，不叠监听） */
+function bindInferConfirmBtn(btn, getNode) {
+  if (!btn) return;
+  btn.onclick = () => {
+    const t = getNode();
+    if (!t || t.status_source !== 'backfill') return;
+    if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未确认状态'); return; }
+    t.status_source = 'user';
+    save(); refresh(); Detail.render(t);
+  };
+}
+
 const Detail = {
   taskId: null,
   _noteDrafts: new Map(), // Map<evid, { taskId, text }>：备注编辑草稿（跨任务可并存）
@@ -164,8 +184,7 @@ Detail.render = function (node) {
       <div class="d-status-row">
         ${(() => {
           const archLock = App.view === 'archived' || isInArchivedTree(node);
-          const infer = node.status_source === 'backfill' && (node.status === 'todo' || node.status === 'doing');
-          const labels = { todo: '未开始', doing: '进行中', waiting: '等待外部', done: '已完成', dropped: '已放弃' };
+          const labels = STATUS_LABELS;
           const curLabel = labels[node.status] || '进行中';
           const terminal = node.status === 'done' || node.status === 'dropped';
           const canMenu = !archLock && !terminal;
@@ -173,7 +192,7 @@ Detail.render = function (node) {
           const title = archLock ? '已归档事项不能修改状态，请先移出归档'
             : terminal ? `${curLabel}：点上方完成/放弃按钮可恢复`
             : '点击切换状态；进行中也可随工作动态自动判断';
-          const inner = `<span class="d-status-dot st-${node.status}"></span><span>${curLabel}</span>${canMenu ? '<span class="d-status-caret">▾</span>' : ''}`;
+          const inner = `<span class="d-status-dot st-${node.status}"></span><span class="d-status-txt">${curLabel}</span>${canMenu ? '<span class="d-status-caret">▾</span>' : ''}`;
           const opt = (st, label) => `<button type="button" role="option" aria-selected="${node.status === st}" class="d-status-opt${node.status === st ? ' on' : ''}" data-st="${st}">${label}${node.status === st ? ' ✓' : ''}</button>`;
           return `<span class="d-status-label">状态</span>
             <div class="d-status-dd" id="d-status-dd">
@@ -187,7 +206,7 @@ Detail.render = function (node) {
               </div>` : ''}
             </div>
             ${node.status === 'waiting' ? `<span class="d-wait-field" id="d-wait-field">${waitFieldInnerHtml(node, archLock)}</span>` : ''}
-            ${infer ? '<span class="d-status-infer" id="d-status-infer">推断状态，请确认<button type="button" class="d-infer-ok" id="d-status-confirm" title="确认当前状态无误（不修改状态值）">确认</button></span>' : ''}`;
+            ${statusInferHtml(node)}`;
         })()}
       </div>
       <textarea id="cmp-text" placeholder="记录备注 / 进展，回车发布到时间轴（Shift+回车换行）">${esc(draftText)}</textarea>
@@ -221,6 +240,59 @@ Detail.render = function (node) {
   }
   // 正序模式默认定位到最新（面板每次渲染滚动都会重置，统一落到底部）
   if (App.state.settings.tlAsc) Detail.scrollBottom();
+};
+
+/* 状态胶囊原位同步（M1）：上传附件自动推进等路径只局部更新胶囊/菜单/infer pill，
+   绝不调用 Detail.render 或 Detail.bind（避免重置 #d-scroll 滚动、抢焦点、丢未 blur 的标题输入）。
+   结构不一致（canMenu 翻转、#d-wait-field 增删需求）留给下一次自然 Detail.render 处理。 */
+Detail.syncStatusRowLocal = function (node) {
+  if (!node || typeof document === 'undefined' || Detail.taskId !== node.id) return;
+  const row = document.querySelector('.d-status-row');
+  if (!row) return;
+  const archLock = App.view === 'archived' || isInArchivedTree(node);
+  const terminal = node.status === 'done' || node.status === 'dropped';
+  const curLabel = STATUS_LABELS[node.status] || '进行中';
+  const title = archLock ? '已归档事项不能修改状态，请先移出归档'
+    : terminal ? `${curLabel}：点上方完成/放弃按钮可恢复`
+    : '点击切换状态；进行中也可随工作动态自动判断';
+
+  const dot = row.querySelector('.d-status-dot');
+  if (dot) dot.className = `d-status-dot st-${node.status}`;
+  const txt = row.querySelector('.d-status-txt');
+  if (txt) txt.textContent = curLabel;
+  const btn = row.querySelector('.d-status-btn');
+  if (btn) btn.setAttribute('title', title);
+  const opts = row.querySelectorAll('.d-status-opt');
+  for (const opt of opts) {
+    const st = opt.getAttribute('data-st');
+    if (st !== 'doing' && st !== 'waiting') continue;
+    const on = node.status === st;
+    opt.textContent = (st === 'doing' ? '进行中' : '等待外部') + (on ? ' ✓' : '');
+    opt.classList.toggle('on', on);
+    opt.setAttribute('aria-selected', String(on));
+  }
+  const hint = row.querySelector('.d-status-hint');
+  if (hint) hint.textContent = node.status === 'todo' ? '写备注/产物也会自动转为进行中' : '进行中可手动设置或随工作动态自动判断';
+
+  // infer 提示 pill 直接原位增删（不与焦点位置挂钩，绝不回退 Detail.render）
+  const inferEl = document.getElementById('d-status-infer');
+  const shouldInfer = node.status_source === 'backfill' && (node.status === 'todo' || node.status === 'doing');
+  if (!shouldInfer && inferEl) {
+    if (inferEl.contains(document.activeElement) && btn && btn.focus) btn.focus(); // 焦点在待删按钮上时先移到状态胶囊
+    if (inferEl.parentNode) inferEl.parentNode.removeChild(inferEl); else if (inferEl.remove) inferEl.remove();
+  } else if (shouldInfer && !inferEl) {
+    const html = statusInferHtml(node);
+    if (typeof row.insertAdjacentHTML === 'function') {
+      row.insertAdjacentHTML('beforeend', html);
+    } else {
+      // 无 insertAdjacentHTML 的环境（如 VM DOM 桩）：解析到临时容器后仅把 infer 子节点 append 到 row 尾部，不动既有子节点
+      const tmp = document.createElement('div');
+      tmp.innerHTML = html;
+      const nodes = Array.from(tmp.childNodes || (tmp.firstElementChild ? [tmp.firstElementChild] : []));
+      nodes.forEach((n) => row.appendChild(n));
+    }
+    bindInferConfirmBtn(document.getElementById('d-status-confirm'), () => (typeof getTask === 'function' ? getTask(Detail.taskId) : null));
+  }
 };
 
 /* 正序模式默认定位到最新：滚到时间轴底部 */
@@ -449,6 +521,7 @@ Detail.bind = function (taskId) {
   const titleEl = document.getElementById('d-title');
   titleEl.addEventListener('blur', () => {
     const t = get(); if (!t) return;
+    if (detailWriteLocked()) { titleEl.textContent = t.title; detailLockToast('当前处于写保护状态，未修改标题'); return; }
     const v = titleEl.textContent.trim();
     if (!v) { titleEl.textContent = t.title; return; }
     if (v === t.title) { titleEl.textContent = t.title; return; }
@@ -486,6 +559,7 @@ Detail.bind = function (taskId) {
 
   document.getElementById('d-priority').onchange = (e) => {
     const t = get(); if (!t) return;
+    if (detailWriteLocked()) { if (e && e.target) e.target.value = String(t.priority); detailLockToast('当前处于写保护状态，未修改优先级'); return; }
     if (App.view === 'archived' || isInArchivedTree(t)) {
       toast('已归档的事项不能修改优先级，请先移出归档'); Detail.render(t); return;
     }
@@ -497,6 +571,12 @@ Detail.bind = function (taskId) {
   // 截止日期：onchange / 快捷 chip / ✕ 清除统一走 setDueVal（同值不发事件；归档函数层拦截并还原输入）
   const setDueVal = (v) => {
     const t = get(); if (!t) return false;
+    if (detailWriteLocked()) {
+      const dueEl = document.getElementById('d-due');
+      if (dueEl) dueEl.value = t.due_at || '';
+      detailLockToast('当前处于写保护状态，未修改截止日期');
+      return false;
+    }
     if (App.view === 'archived' || isInArchivedTree(t)) {
       toast('已归档的事项不能修改截止日期，请先移出归档'); Detail.render(t); return false;
     }
@@ -520,6 +600,7 @@ Detail.bind = function (taskId) {
   if (dueClear) dueClear.onclick = () => setDueVal(null);
   document.getElementById('d-star').onclick = () => {
     const t = get(); if (!t) return;
+    if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未修改高亮'); return; }
     if (App.view === 'archived' || isInArchivedTree(t)) {
       toast('已归档的事项不能修改高亮，请先移出归档'); Detail.render(t); return;
     }
@@ -541,6 +622,7 @@ Detail.bind = function (taskId) {
     if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     const t = get(); if (!t) return;
+    if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未添加标签'); return; }
     const v = tagAdd.value.trim();
     Detail._tagDrafts.delete(taskId);
     t.tags = t.tags || [];
@@ -554,6 +636,7 @@ Detail.bind = function (taskId) {
   document.querySelectorAll('#detail-body [data-tagdel]').forEach((b) => {
     b.onclick = () => {
       const t = get(); if (!t) return;
+      if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未移除标签'); return; }
       const v = b.dataset.tagdel;
       t.tags = (t.tags || []).filter((x) => x !== v);
       save(); refresh(); Detail.render(t);
@@ -595,6 +678,7 @@ Detail.bind = function (taskId) {
       btn.onclick = () => {
         const to = btn.dataset.st;
         closeStatusMenu();
+        if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未修改状态'); return; }
         const t = get(); if (!t) return;
         if (App.view === 'archived' || isInArchivedTree(t)) { toast('已归档的事项不能修改状态，请先移出归档'); return; }
         if (!Core.STATUSES.includes(to) || to === t.status) return;
@@ -614,6 +698,12 @@ Detail.bind = function (taskId) {
   function applyWaitVal(raw, focusMode) {
     const t = get(); if (!t || t.status !== 'waiting') return;
     if (App.view === 'archived' || isInArchivedTree(t)) return;
+    if (detailWriteLocked()) {
+      detailLockToast('当前处于写保护状态，未修改等待对象');
+      Detail._waitEditId = null;
+      renderWaitField(focusMode || 'none');
+      return;
+    }
     const v = String(raw || '').trim() || null;
     if (v === (t.waiting_on || null)) {
       Detail._waitEditId = null;
@@ -697,14 +787,9 @@ Detail.bind = function (taskId) {
   }
   bindWaitField();
 
-  const inferOk = document.getElementById('d-status-confirm');
-  if (inferOk) inferOk.onclick = () => {
-    const t = get(); if (!t || t.status_source !== 'backfill') return;
-    t.status_source = 'user';
-    save(); refresh(); Detail.render(t);
-  };
+  bindInferConfirmBtn(document.getElementById('d-status-confirm'), get);
   const archBtn = document.getElementById('d-archive');
-  if (archBtn) archBtn.onclick = () => setArchive(taskId, !getTask(taskId).archived);
+  if (archBtn) archBtn.onclick = () => { const t = get(); if (!t) return; if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未修改归档状态'); return; } setArchive(taskId, !t.archived); };
   document.getElementById('d-del').onclick = async () => {
     const t = get(); if (!t) return;
     const n = countDesc(t);
@@ -722,12 +807,14 @@ Detail.bind = function (taskId) {
     };
   });
   document.querySelector('#detail-body .tl-order[data-act="tl-order"]').onclick = () => {
+    if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未修改时间轴设置'); return; }
     App.state.settings.tlAsc = !App.state.settings.tlAsc;
     save();
     Detail.render(get());
     if (App.state.settings.tlAsc) Detail.scrollBottom(); // 切到正序时定位最新
   };
   document.querySelector('#detail-body [data-act="tl-echo"]').onclick = () => {
+    if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未修改时间轴设置'); return; }
     App.state.settings.tlEcho = !App.state.settings.tlEcho;
     save();
     Detail.render(get());
@@ -760,11 +847,12 @@ Detail.bind = function (taskId) {
         if (!ev) return;
         const doDel = () => {
           if (detailWriteLocked()) { detailLockToast('当前处于写保护状态，未删除该条记录'); return; }
-          const isFile = ev.type === 'attachment.added' && ev.payload.stored_name && !ev.payload.gone;
+          const curEv = findEv(ev.id); if (!curEv) return; // L12 幂等：事件已被首次删除时直接返回，不重复删文件/落盘/弹 toast
+          const isFile = curEv.type === 'attachment.added' && curEv.payload.stored_name && !curEv.payload.gone;
           let delPromise = null, syncDelFail = false;
           if (isFile) { // 附件文件一并删除（stored_name 全局唯一，无他处引用）
             try {
-              const r = window.api.deleteAttachment(ev.payload.stored_name);
+              const r = window.api.deleteAttachment(curEv.payload.stored_name);
               delPromise = Promise.resolve(r); // 兼容返回非 Promise 的 mock
             } catch (_) { syncDelFail = true; }
           }
@@ -1094,6 +1182,9 @@ Detail.uploadFiles = async function (taskId, fileList) {
       if (ta) ta.focus();
     }
   }
+  // M1：同步当前打开详情的状态胶囊/菜单/infer pill（纯原位幂等，也覆盖子项上传期间父项被自动推进而当前正打开父项的场景）
+  const openNode = typeof getTask === 'function' ? getTask(Detail.taskId) : null;
+  if (openNode) Detail.syncStatusRowLocal(openNode);
   if (abortedDeleted) {
     const extra = ok || fail ? `（已写入 ${ok} 个${fail ? `，${fail} 个失败` : ''}）` : '';
     toast(`任务已删除，已停止上传剩余附件${extra}`);
