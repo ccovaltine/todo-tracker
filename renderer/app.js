@@ -79,6 +79,30 @@ const BK_ICONS = {
   warn: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>',
 };
 
+let _backupTrapBound = false;
+function ensureBackupTrap() {
+  if (_backupTrapBound) return;
+  _backupTrapBound = true;
+  document.addEventListener('keydown', onBackupTrapKeydown); // 故意不传 true（bubble 阶段），与 :99 Esc 监听一致
+}
+function onBackupTrapKeydown(e) {
+  if (!e || e.key !== 'Tab' || e.isComposing) return;
+  const ov = document.getElementById('backup-ov');
+  if (!ov || !ov.classList || !ov.classList.contains('show')) return;
+  const cf = document.getElementById('confirm-ov');
+  if (cf && cf.classList && cf.classList.contains('show')) return;
+  const lp = document.getElementById('llm-pop');
+  if (lp && lp.classList && !lp.classList.contains('hidden')) return;
+  const btns = Array.from(ov.querySelectorAll('button')).filter((b) => !b.disabled);
+  if (!btns.length) return;
+  e.preventDefault();
+  const active = document.activeElement;
+  const idx = btns.indexOf(active);
+  if (idx === -1) { const f = e.shiftKey ? btns[btns.length - 1] : btns[0]; if (f && f.focus) f.focus(); return; }
+  const next = e.shiftKey ? (idx === 0 ? btns[btns.length - 1] : btns[idx - 1]) : (idx === btns.length - 1 ? btns[0] : btns[idx + 1]);
+  if (next && next.focus) next.focus();
+}
+
 function closeBackupModal() {
   if (App._bkBusy) return; // 备份/恢复进行中不允许误关
   if (App._restoring) { toast('写保护尚未解除，请先点击「重新加载磁盘数据」'); return; } // 恢复后写锁未解除前不允许误关
@@ -87,6 +111,7 @@ function closeBackupModal() {
 }
 
 function renderBackupModal(st) {
+  ensureBackupTrap();
   if (st) App._bkStatus = st;
   st = App._bkStatus;
   let ov = document.getElementById('backup-ov');
@@ -152,7 +177,7 @@ function renderBackupModal(st) {
     footHint = busy ? '正在备份中，请稍候…' : '备份文件保存在本地，所有历史快照永不自动删除';
     footBtns = `
       <button class="bk-btn" data-bk-act="close" ${busy || App._restoring ? 'disabled' : ''}>取消</button>
-      <button class="bk-btn primary" data-bk-act="do-backup" ${busy || !st ? 'disabled' : ''}>${busy ? '<span class="bk-spin"></span>正在备份…' : (st && st.monthDone ? '立即备份（更新本月）' : '立即备份（新建）')}</button>`;
+      <button class="bk-btn primary" data-bk-act="do-backup" ${busy || App._restoring || !st ? 'disabled' : ''}>${busy ? '<span class="bk-spin"></span>正在备份…' : (st && st.monthDone ? '立即备份（更新本月）' : '立即备份（新建）')}</button>`;
   } else {
     const list = (st && st.backups) || [];
     bodyHtml = `
@@ -168,7 +193,7 @@ function renderBackupModal(st) {
               <div class="bk-item-t">${esc(b.label)}</div>
               <div class="bk-item-meta">${esc(fmtBackupTime(b.at))} · 附件 ${b.attachmentCount} 个 · ${fmtSize(b.totalBytes)}</div>
             </div>
-            <button class="bk-btn sm" data-bk-act="do-restore" data-id="${esc(b.id)}" ${busy ? 'disabled' : ''}>恢复</button>
+            <button class="bk-btn sm" data-bk-act="do-restore" data-id="${esc(b.id)}" ${busy || App._restoring ? 'disabled' : ''}>恢复</button>
           </div>`).join('') : '<div class="bk-empty">暂无可恢复的备份</div>'}
       </div>`;
     footHint = `共 ${list.length} 份可用备份存档`;
@@ -213,16 +238,18 @@ async function onBackupModalClick(e) {
     return;
   }
   if (act === 'do-backup') {
+    if (App._restoring) { toast('写保护尚未解除，请先点击「重新加载磁盘数据」'); return; }
     const st = App._bkStatus || {};
     const overwrite = !!st.monthDone;
+    App._bkBusy = true; // 确认期间重入令牌（不调 renderBackupModal，避免假执行横幅与按钮被替换丢焦点）
     const yes = await uiConfirm(
       overwrite
         ? `确定要用当前最新数据更新本月备份（${st.month}）吗？\n\n将完整重新复制全部事项、附件图片、总结与配置，覆盖该月现有备份；其他历史月份保持不变。`
         : `确定要立即新建本月备份（${st.month}）吗？\n\n将完整复制全部事项、附件图片、总结与配置，生成一份独立的物理副本。`,
       { okText: overwrite ? '确认更新备份' : '开始备份' }
     );
-    if (!yes) return;
-    App._bkBusy = true; App._bkErr = null; App._bkErrNeedReload = false; renderBackupModal();
+    if (!yes) { App._bkBusy = false; return; }
+    App._bkBusy = true; App._bkErr = null; if (!App._restoring) App._bkErrNeedReload = false; renderBackupModal();
     try {
       const saved = await saveNow(); // 先把防抖中的最新改动落盘
       if (saved !== true) {
@@ -243,15 +270,18 @@ async function onBackupModalClick(e) {
     return;
   }
   if (act === 'do-restore') {
+    if (App._restoring) { toast('写保护尚未解除，请先点击「重新加载磁盘数据」'); return; }
+    let abandonedUnsaved = false;
     const id = t.dataset.id;
     const item = ((App._bkStatus && App._bkStatus.backups) || []).find((b) => b.id === id);
     const label = item ? item.label : id;
+    App._bkBusy = true; // 确认期间重入令牌（不改 Tab/文案，不重绘）
     const yes = await uiConfirm(
       `确定要从「${label}」恢复数据吗？\n\n当前事项与模型配置将还原为该备份的内容（附件只补充/覆盖同名文件，不额外删除磁盘文件）。\n恢复前会自动为当前数据生成一份「恢复前保险存档」。\n\n恢复完成后应用将自动重新载入。`,
       { okText: '确认恢复', danger: true }
     );
-    if (!yes) return;
-    App._bkTab = 'restore'; App._bkBusy = true; App._bkErr = null; App._bkErrNeedReload = false; renderBackupModal();
+    if (!yes) { App._bkBusy = false; return; }
+    App._bkTab = 'restore'; App._bkBusy = true; App._bkErr = null; if (!App._restoring) App._bkErrNeedReload = false; renderBackupModal();
     // 恢复前先把防抖中的最新改动落盘，使主进程 pre-restore 保险存档包含最新状态；
     // 若当前处于 _dataBlocked 写冻结，saveNow 会因 isWriteLocked() 安全跳过（安全设计而非写失败），直接进恢复。
     if (!isWriteLocked()) {
@@ -263,6 +293,7 @@ async function onBackupModalClick(e) {
           { okText: '放弃未落盘修改并继续', danger: true }
         );
         if (!goOn) { App._bkBusy = false; renderBackupModal(App._bkStatus); return; } // 不置 _restoring、不调 backupRestore
+        abandonedUnsaved = true;
       }
     }
     // 关键：恢复期间冻结渲染进程的自动/卸载落盘，防止内存旧状态把刚恢复的 data.json 覆盖回去
@@ -277,12 +308,18 @@ async function onBackupModalClick(e) {
         return; // 保持 App._restoring = true 直到 reload，阻止 beforeunload 保存旧内存
       }
       if (r && r.untouched === true) {
-        // 主进程确认第 2 步前即失败，线上磁盘完全未被本次恢复改动：解除本次 _restoring 写锁，
-        // isWriteLocked() 自然回落到 App._dataBlocked 原状态，允许用户关闭窗口继续工作或另选备份。
-        App._restoring = false; App._bkBusy = false;
-        App._bkErr = '恢复未完成：' + ((r && r.error) || '未知原因') + '。本次恢复未改动当前磁盘数据，可关闭窗口继续工作或另选备份。';
-        App._bkErrNeedReload = false;
-        toast('恢复未完成，当前数据未被改动');
+        App._bkBusy = false;
+        if (!abandonedUnsaved) {
+          App._restoring = false;
+          App._bkErr = '恢复未完成：' + ((r && r.error) || '未知原因') + '。本次恢复未改动当前磁盘数据，可关闭窗口继续工作或另选备份。';
+          App._bkErrNeedReload = false;
+          toast('恢复未完成，当前数据未被改动');
+        } else {
+          App._restoring = true;
+          App._bkErrNeedReload = true;
+          App._bkErr = '恢复未完成：' + ((r && r.error) || '未知原因') + '。本次恢复未改动当前磁盘数据，但您已确认放弃未落盘修改；为安全起见仍保持写保护，请点击下方按钮重新加载磁盘数据后再继续工作。';
+          toast('写保护未解除，请点击「重新加载磁盘数据」');
+        }
         renderBackupModal();
         return;
       }
@@ -326,10 +363,14 @@ function bindBackupUI() {
 /* ---------- 应用内异步确认弹窗 ----------
    替代同步 confirm()：Electron 下同步对话框会阻塞渲染进程，
    关闭后 Windows 原生焦点可能卡死（点击/输入失效），故全部改为不阻塞的应用内弹窗 */
+let _activeConfirmDone = null;
 function uiConfirm(msg, opts = {}) {
+  if (_activeConfirmDone) { const prev = _activeConfirmDone; _activeConfirmDone = null; prev(false); }
   return new Promise((resolve) => {
     let ov = document.getElementById('confirm-ov');
     if (!ov) { ov = document.createElement('div'); ov.id = 'confirm-ov'; document.body.appendChild(ov); }
+    const prevFocus = (document.activeElement && document.activeElement !== document.body && !ov.contains(document.activeElement))
+      ? document.activeElement : null;
     ov.innerHTML = `
       <div class="cf-box">
         <div class="cf-msg">${esc(msg)}</div>
@@ -340,26 +381,51 @@ function uiConfirm(msg, opts = {}) {
       </div>`;
     ov.classList.add('show');
     let settled = false;
+    const btnList = () => Array.from(ov.querySelectorAll('.cf-btn')).filter((b) => !b.disabled);
     const done = (v) => {
-      if (settled) return; // 幂等：防止按钮点击与键盘等并发重复清理/resolve
+      if (settled) return;
       settled = true;
+      if (_activeConfirmDone === done) _activeConfirmDone = null;
       ov.classList.remove('show');
       document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      if (prevFocus && prevFocus !== document.body && prevFocus.isConnected !== false && !prevFocus.disabled && !ov.contains(prevFocus) && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus(); } catch (_) {}
+      }
       resolve(v);
     };
     const onKey = (e) => {
+      if (settled) return;
+      if (e.key === 'Tab') {
+        const b = btnList();
+        if (!b.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = b.indexOf(document.activeElement);
+        const next = idx === -1 ? (e.shiftKey ? b[b.length - 1] : b[0])
+          : (e.shiftKey ? (idx === 0 ? b[b.length - 1] : b[idx - 1]) : (idx === b.length - 1 ? b[0] : b[idx + 1]));
+        if (next && next.focus) next.focus();
+        return;
+      }
       if (e.key !== 'Escape') return;
-      if (e.isComposing || e.keyCode === 229) return; // 输入法选词 Esc 不误关确认框
-      // capture 阶段拦截并停止传播，避免早于本框注册的底层冒泡 Esc（如备份中心）一并关闭
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopPropagation();
       done(false);
     };
+    const onFocusIn = (e) => {
+      if (settled || !ov.classList.contains('show')) return;
+      if (!e || !e.target || ov.contains(e.target)) return;
+      const ok = ov.querySelector('.cf-btn.primary, .cf-btn.danger') || btnList()[0];
+      if (ok && ok.focus) ok.focus();
+    };
     document.addEventListener('keydown', onKey, true);
+    document.addEventListener('focusin', onFocusIn, true);
     ov.querySelectorAll('.cf-btn').forEach((b) => { b.onclick = () => done(b.dataset.r === '1'); });
     ov.onclick = (e) => { if (e.target === ov) done(false); };
+    _activeConfirmDone = done;
     const ok = ov.querySelector('.cf-btn.primary, .cf-btn.danger');
-    if (ok) ok.focus(); // 回车即确认
+    if (ok) ok.focus();
   });
 }
 
@@ -609,6 +675,7 @@ function unfinishedDescendants(n) {
    因此允许「未归档子项（!n.archived）从归档树内移出到非归档父容器/顶层空白处」作为脱离归档的恢复通道，
    但自身 archived=true 的节点、已归档视图、以及移入归档树均拒绝。 */
 function canMoveNode(dragId, targetId, mode) {
+  if (isWriteLocked()) return { ok: false, reason: '当前处于写保护状态，未移动事项' };
   const dE = App.index.get(dragId), tE = App.index.get(targetId);
   if (!dE || !tE || dragId === targetId) return { ok: false, reason: '无效的目标位置' };
   if (isDescendant(dragId, targetId)) return { ok: false, reason: '不能移动到自身或自己的子项下' };
@@ -631,6 +698,7 @@ function canMoveNode(dragId, targetId, mode) {
 
 /* 拖拽移动：mode = into | before | after */
 function moveNode(dragId, targetId, mode) {
+  if (isWriteLocked()) return false;
   const chk = canMoveNode(dragId, targetId, mode);
   if (!chk.ok) return false;
   const dE = App.index.get(dragId), tE = App.index.get(targetId);
@@ -686,6 +754,7 @@ function makeNode(title, priority, dueDate) {
 }
 
 function createTask(title, priority, dueDate) {
+  if (isWriteLocked()) { toast('当前处于写保护状态，未添加事项'); return null; }
   const t = makeNode(title, priority, dueDate);
   logEvent('node.created', t.id, null, { title, ...(dueDate ? { due_at: dueDate } : {}) }); // R1：创建只发一条 user 事件
   App.state.roots.unshift(t);
@@ -698,6 +767,7 @@ function createTask(title, priority, dueDate) {
 }
 
 function createChild(parentId, title) {
+  if (isWriteLocked()) { toast('当前处于写保护状态，未添加分项'); return null; }
   const pE = App.index.get(parentId);
   if (!pE || pE.level >= 3 || !title.trim()) return null;
   const p = pE.node;
@@ -828,6 +898,7 @@ function deleteNode(id) {
 /* todaySkip 记"移出当日"的日期串（YYYY-MM-DD）：仅当天生效，隔天自动回到今日视图；
    旧数据的 true/false 布尔值与任何日期串都不相等，自然视为"非今日移出"，无需迁移 */
 function todaySkip(id) {
+  if (isWriteLocked()) { toast('当前处于写保护状态，未修改今日设置'); return; }
   const n = getTask(id); if (!n) return;
   n.todaySkip = todayStr();
   save(); refresh();
@@ -837,6 +908,7 @@ function todaySkip(id) {
 }
 
 function todayAdd(id) {
+  if (isWriteLocked()) { toast('当前处于写保护状态，未修改今日设置'); return; }
   const n = getTask(id); if (!n) return;
   if (n.status === 'done' && !doneToday(n)) { toast('已完成的事项不会显示在今日视图'); return; }
   if (n.status === 'dropped' && !abortedToday(n)) { toast('已放弃的事项不会显示在今日视图'); return; }
@@ -3282,6 +3354,7 @@ function bindPinboard() {
     }
     const dot = e.target.closest('[data-pcolor]');
     if (dot) { // 换便签纸色（并记住，供新便签沿用）
+      if (isWriteLocked()) { toast('当前处于写保护状态，未修改便签颜色'); return; }
       const p = App.state.pinboard.find((x) => x.id === dot.dataset.pid);
       if (p) { p.color = Number(dot.dataset.pcolor); App._pinColor = p.color; save(); renderPinboard(); }
       return;
@@ -3290,6 +3363,7 @@ function bindPinboard() {
     if (e.target.closest('#pin-img-btn')) { document.getElementById('pin-file').click(); return; }
     const isz = e.target.closest('[data-isz]');
     if (isz) { // 图片三档尺寸（大＝满列宽）
+      if (isWriteLocked()) { toast('当前处于写保护状态，未修改图片尺寸'); return; }
       const p = App.state.pinboard.find((x) => x.id === isz.dataset.pid);
       if (p) { p.size = isz.dataset.isz; save(); renderPinboard(); }
       return;
@@ -3311,6 +3385,7 @@ function bindPinboard() {
       e.preventDefault();
       const v = e.target.value.trim();
       if (v) {
+        if (isWriteLocked()) { toast('当前处于写保护状态，未添加便签'); return; }
         App.state.pinboard.unshift({ id: uid(), ts: Date.now(), type: 'text', text: v, color: App._pinColor == null ? 5 : App._pinColor }); // 新便签排最前（左上角），默认灰
         App._pinDraft = '';
         App._pinOpen = false; // 提交后收起，保持置顶区 footprint 最小
@@ -3344,7 +3419,7 @@ function bindPinboard() {
       const card = inp.closest('.pin');
       if (commit) {
         const v = inp.value.trim();
-        if (v && v !== p.text) { p.text = v; p.ts = Date.now(); save(); }
+        if (isWriteLocked()) { toast('当前处于写保护状态，未修改便签'); } else if (v && v !== p.text) { p.text = v; p.ts = Date.now(); save(); }
       }
       // 原位恢复 .pin-text，不整块 renderPinboard()：避免 blur 同步重建使 mousedown 目标被摘除而吞掉第一下 click
       const div = document.createElement('div');
@@ -3415,6 +3490,7 @@ function bindPinboard() {
     const from = list.findIndex((p) => p.id === drag.id);
     const to = list.findIndex((p) => p.id === card.dataset.pid);
     if (from < 0 || to < 0 || from === to) return;
+    if (isWriteLocked()) return;
     list.splice(to, 0, list.splice(from, 1)[0]); // 挪到目标卡当前位置
     renderPinboard(); // ghost 独立于列表，重渲染不受影响
     const mine = wrap.querySelector(`.pin[data-pid="${drag.id}"]`);
@@ -3422,6 +3498,7 @@ function bindPinboard() {
   });
   const endDrag = (commit) => {
     if (!drag) return;
+    if (isWriteLocked()) commit = false;
     drag.ghost.remove();
     document.body.classList.remove('pin-dragging');
     if (!commit) App.state.pinboard = drag.from; // Esc：还原拖动前顺序
@@ -4076,6 +4153,7 @@ function bindDnd() {
     App.dropTarget = null;
     clearDropHint();
     if (!App.dragId) return;
+    if (isWriteLocked()) { App.dragId = null; toast('当前处于写保护状态，未移动事项'); return; }
     if (target) {
       const chk = canMoveNode(App.dragId, target.id, target.mode);
       if (!chk.ok) toast(chk.reason || '无法移动到该位置');
@@ -4115,6 +4193,7 @@ function bindEvents() {
   });
 
   document.getElementById('task-list').addEventListener('click', (e) => {
+    if (document.getElementById('confirm-ov')?.classList.contains('show')) return;
     const tagBtn = e.target.closest('[data-atag]'); // 标签筛选（今日 / 进行中 / 归档视图通用）
     if (tagBtn) {
       const t = tagBtn.dataset.atag || null;
@@ -4164,12 +4243,13 @@ function bindEvents() {
       e.preventDefault();
       const parentId = e.target.dataset.parent;
       const v = e.target.value.trim();
-      App.addingChild = null; // 先收起输入行，杜绝重渲染触发的 focusout 重复创建
+      if (!isWriteLocked()) App.addingChild = null; // 先收起输入行，杜绝重渲染触发的 focusout 重复创建（写锁下保留输入行）
       if (v) createChild(parentId, v); // 内部会 refresh（无输入行）
     } else if (e.key === 'Escape') { App.addingChild = null; renderList(); }
   });
   document.getElementById('task-list').addEventListener('focusout', (e) => {
     if (e.target.id !== 'child-input' || !e.target.isConnected || !App.addingChild) return;
+    if (isWriteLocked()) { App.addingChild = null; const row = e.target.closest('.addchild-row'); if (row && row.isConnected) row.remove(); return; }
     const v = e.target.value.trim();
     const parentId = e.target.dataset.parent;
     App.addingChild = null;
@@ -4194,6 +4274,7 @@ function bindEvents() {
     const title = qaTitle.value.trim();
     if (!title) { qaTitle.focus(); return; }
     const t = createTask(title, document.getElementById('qa-priority').value, document.getElementById('qa-due').value);
+    if (!t) return;
     qaTitle.value = ''; document.getElementById('qa-due').value = '';
     closeFab();
     toast(t && visibleRoots().some((r) => r && r.id === t.id) ? '已添加' : '已添加，当前筛选条件下暂不显示（可清除筛选后查看）');

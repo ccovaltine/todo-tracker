@@ -1098,7 +1098,7 @@ body.pin-dragging .pin { transition: none; }
 #toast {
   position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%) translateY(20px);
   background: var(--overlay-bg); color: #fff; padding: 9px 18px; border-radius: 9px;
-  font-size: 13px; opacity: 0; pointer-events: none; transition: all .25s; z-index: 99;
+  font-size: 13px; opacity: 0; pointer-events: none; transition: all .25s; z-index: 160;
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
