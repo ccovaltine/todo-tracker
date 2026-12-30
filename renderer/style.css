@@ -394,6 +394,13 @@ body { display: flex; flex-direction: column; }
 #task-list.tl-graph { overflow: hidden; padding: 0 2px; display: flex; flex-direction: column; scrollbar-gutter: auto; }
 #task-list.tl-graph .entity-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-bottom: 0; }
 #task-list.tl-graph .entity-hint { margin-bottom: 8px; }
+/* 详情抽屉开合只改画布宽度、不改画布顶边/高度：锁定图谱上方工具区行高，杜绝提示文案/按钮折行导致节点在屏幕上瞬跳 */
+#task-list.tl-graph .entity-bar { flex-wrap: nowrap; }
+#task-list.tl-graph .entity-bar .entity-tabs { flex: none; }
+#task-list.tl-graph .entity-search { min-width: 72px; }
+#task-list.tl-graph .entity-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#task-list.tl-graph .eg-toolbar { height: 59px; align-content: center; }
+#task-list.tl-graph .eg-chips, #task-list.tl-graph .eg-actions { flex-wrap: nowrap; }
 #eg-root { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .eg-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 .eg-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }

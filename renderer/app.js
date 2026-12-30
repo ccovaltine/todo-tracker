@@ -1333,11 +1333,11 @@ function renderEntityView() {
         </div>` : ''}
         <input type="search" id="entity-search" class="entity-search" placeholder="${tab === 'refs' ? '筛选链接 / 短名 / 来源事项…' : tab === 'mentions' ? '筛选 @人名 / 来源事项…' : '在图谱中定位事项 / PR / @人名…'}" value="${esc(App._entityQuery || '')}">
       </div>
-      <div class="entity-hint">${tab === 'refs'
+      <div class="entity-hint" title="${tab === 'graph' ? '事项节点连接其标题、备注、等待对象里出现的 #链接 与 @人名；点事项原位查看详情，点实体在节点旁查看出处；「任务列表」可勾选展示事项。' : ''}">${tab === 'refs'
         ? '在标题、备注或等待对象中写 <b>#https://…</b> 即自动收录引用；同一链接多次出现自动合并，跨仓库同编号 PR 自动带 org/repo 前缀。'
         : tab === 'mentions'
           ? '在标题、备注或等待对象（waiting_on）中写 <b>@人名</b> 即自动收录提及；邮箱里的 @域名（如 name@huawei.com）不计入。'
-          : '事项节点连接其标题、备注、等待对象里出现的 #链接 与 @人名；<b>点事项直达详情并居中</b>，点实体在节点旁查看出处；「任务列表」可勾选展示事项。'}</div>
+          : '事项节点连接其标题、备注、等待对象里出现的 #链接 与 @人名；<b>点事项原位查看详情</b>，点实体在节点旁查看出处；「任务列表」可勾选展示事项。'}</div>
       ${tab === 'graph' ? '<div id="eg-root"></div>' : '<div id="entity-cards"></div>'}
     </div>`;
   const cardsBox = document.getElementById('entity-cards');
@@ -1599,8 +1599,9 @@ function renderEntityGraph(rootEl, refs, mentions) {
   const tipEl = rootEl.querySelector('.eg-tip');
   let selectedId = null;
   let popNodeId = null;
-  let followNodeId = null;
-  let autoFitUntil = 0;
+  let mountFitTimer = null;
+  let closeFitTimer = null;
+  let detailCloseMo = null;
   let lastDragTs = 0;
   let destroyed = false;
 
@@ -1724,7 +1725,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
         'border-color': P.accentCss, 'border-width': 2.8, 'overlay-opacity': 0,
       })
       .selector('node.sel').style({
-        'border-color': P.accentCss, 'border-width': 2.8, 'overlay-opacity': 0,
+        'border-color': P.accentCss, 'border-width': 3.4, 'overlay-opacity': 0,
       })
       .selector('node:selected').style({
         'border-color': P.accentCss, 'border-width': 2.8, 'overlay-opacity': 0,
@@ -1750,6 +1751,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
       })
       .selector('node.item.root.sel').style({
         'border-color': P.rootSelBorder, 'border-style': 'double', 'border-width': 6,
+        'background-color': P.rootSelFill,
       })
       // 事项不按归档状态改样式（统一按根/二级/三级层级样式展示），归档信息仅在悬停提示中附带
       .selector('node:active').style({ 'overlay-opacity': 0 })
@@ -1762,7 +1764,17 @@ function renderEntityGraph(rootEl, refs, mentions) {
       .selector('edge.mention').style({ 'line-color': P.menEdge, 'line-style': 'dashed', 'line-dash-pattern': [6, 4] })
       .selector('edge.hier').style({ 'line-color': P.hierEdge, 'line-style': 'solid' })
       .selector('node.dim').style({ opacity: 0.36 })
-      .selector('edge.dim-edge').style({ opacity: 0.12 });
+      .selector('edge.dim-edge').style({ opacity: 0.12 })
+      // 邻域高亮（独立于搜索 dim，置于样式表末尾确保同优先级覆盖）：选中节点外圈光晕 + 底色加深；
+      // 一跳邻居轻光晕保持全亮、关联连线染主题色高亮，其余节点/边柔和变淡（沿用 120ms opacity 过渡不硬闪）
+      .selector('node.hl-nb').style({
+        'border-color': P.accentCss, 'opacity': 1, 'z-index': 20,
+      })
+      .selector('edge.hl-edge').style({
+        'line-color': P.accentCss, 'opacity': 1, 'z-index': 5,
+      })
+      .selector('node.hl-faded').style({ 'opacity': 0.25 })
+      .selector('edge.hl-faded-edge').style({ 'opacity': 0.08 });
   }
 
   /* 按节点真实字体测量像素宽截断文本，保证 disp 在任何字号/字重下都不溢出胶囊；
@@ -1900,9 +1912,21 @@ function renderEntityGraph(rootEl, refs, mentions) {
 
   // 自动适应视图的缩放上限：勾选节点很少时不再无限制放大到 3~4 倍导致卡片虚大
   const FIT_MAX_ZOOM = 1.3;
-  function fitGraph() {
-    if (destroyed || !cy.elements().length) return;
+  /* cy.resize() 在容器尺寸变化时会同步给各图层 canvas.width 赋值、立即清空位图，而内置 redraw() 只排下一帧 rAF；
+     RO 回调处于当帧 layout 后/paint 前（rAF 绘制阶段已过），若不同步补画，过渡动画每一帧 paint 出来的都是空白画布。
+     同步 render 仅按当前 pan/zoom 重绘位图，不改 pan/zoom、不停动画、不触发 fit。 */
+  function resizeCanvasSync() {
+    if (destroyed || !cy) return;
     cy.resize();
+    if (typeof cy.renderer === 'function') {
+      const r = cy.renderer();
+      if (r && typeof r.render === 'function') r.render();
+    }
+  }
+  function fitGraph() {
+    stopNodeRevealAnim();
+    if (destroyed || !cy.elements().length) return;
+    resizeCanvasSync();
     // 图例已是窄矮横条，不再做图例避让，直接全图居中铺满画布（四周留 26px 边距）
     cy.fit(cy.elements(), 26);
     if (cy.zoom() > FIT_MAX_ZOOM) {
@@ -1911,14 +1935,46 @@ function renderEntityGraph(rootEl, refs, mentions) {
     }
   }
 
-  /* 保持指定节点在当前剩余可视画布正中（缩放不变，仅平移；详情抽屉动画期间每帧跟随） */
-  function centerNodeInView(id) {
-    if (destroyed) return;
+  /* 立即停止 core 上的视口平移动画（当前图谱 core 动画仅「最小避让」使用；
+     Cytoscape 外部写 cy.pan() 不会取消运行中的动画，必须显式 cy.stop(true)）。
+     cy.stop(true) 只清 core 动画队列、就地冻结（jumpToEnd 省略）、不触发 complete/pan 事件，重入安全；
+     try/catch 兼容未实现 cy.stop 的既有 VM 测试 mock。 */
+  function stopNodeRevealAnim() {
+    if (!cy || cy.destroyed()) return;
+    try { cy.stop(true); } catch (e) {}
+  }
+
+  /* 取消延迟自动 fit（挂载初次对齐 / 关闭详情后重 fit）：一旦用户手动动镜头或点击了节点，绝不再自动 fit 打扰 */
+  function cancelMountFit() {
+    if (mountFitTimer) { clearTimeout(mountFitTimer); mountFitTimer = null; }
+    if (closeFitTimer) { clearTimeout(closeFitTimer); closeFitTimer = null; }
+  }
+
+  /* 方案 A 最小避让：不改缩放、不动纵向 pan.y、不居中。
+     仅当节点渲染包围盒超出最终安全水平区间 [PAD, targetW - PAD] 时做刚好露出的最小水平平移；
+     未超界则完全不动镜头并返回 false。targetW 为详情面板展开完成后的目标画布宽度。 */
+  const REVEAL_PAD = 28;
+  const DETAIL_OPEN_WIDTH = 440; // 与 style.css:289 `#detail.open { width: 440px }` 一致（border-box 含 1px 边框）
+  function revealNodeIfOccluded(id, targetW) {
+    if (destroyed || !cy || cy.destroyed()) return false;
     const el = cy.getElementById(id);
-    if (!el || !el.length) return;
-    cy.resize();
-    const p = el.position(), z = cy.zoom();
-    cy.pan({ x: cy.width() / 2 - p.x * z, y: cy.height() / 2 - p.y * z });
+    if (!el || !el.length || (el.visible && !el.visible())) return false;
+    const W = Number(targetW);
+    if (!Number.isFinite(W) || W <= 0) return false;
+    const rbb = el.renderedBoundingBox(); // 容器 CSS px，含边框/标签；x_rendered = pos.x*zoom + pan.x
+    const minX = REVEAL_PAD, maxX = W - REVEAL_PAD;
+    let dx = 0;
+    if (rbb.x2 > maxX) dx = maxX - rbb.x2;
+    if (rbb.x1 + dx < minX) dx = minX - rbb.x1; // 左超界在此生效；超宽节点退化为左缘贴 28
+    if (Math.abs(dx) < 0.5) return false;
+
+    stopNodeRevealAnim(); // 先就地停住上一段，保证本次 cy.animate 不进入排队
+    const pan = cy.pan();
+    cy.animate(
+      { pan: { x: pan.x + dx, y: pan.y } }, // y 显式传当前值，保证纵向纹丝不动
+      { duration: 200, easing: 'ease-out-cubic' },
+    );
+    return true;
   }
 
   /* 对指定节点集合做纯几何最小位移去重叠（分量内部调用，不跨无关分量推挤） */
@@ -2414,6 +2470,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
   }
 
   function runLayout(opts) {
+    stopNodeRevealAnim();
     opts = opts || {};
     layoutSeq++;
     layoutReady = new Promise((resolve) => {
@@ -2453,12 +2510,41 @@ function renderEntityGraph(rootEl, refs, mentions) {
     });
   }
 
+  /* 选中与邻域高亮：选中节点加 .sel；一跳邻居加 .hl-nb、与选中节点直接相连的边加 .hl-edge；
+     其余节点/边加 .hl-faded / .hl-faded-edge 变淡。与搜索过滤的 dim/dim-edge 类名完全独立，互不清除。
+     点空白（closePop(true)）清空 selectedId 后全部移除。逐名单类名增删以兼容极简测试 mock，
+     不依赖 connectedEdges / neighborhood 等方法，统一包在 cy.batch 内一次提交样式避免中间态闪烁。 */
   function syncClassesFromPop() {
-    cy.nodes().removeClass('sel');
-    if (selectedId) {
+    const apply = () => {
+      const ns = cy.nodes();
+      const es = typeof cy.edges === 'function' ? cy.edges() : null;
+      cy.nodes().removeClass('sel');
+      if (ns && ns.removeClass) { ns.removeClass('hl-nb'); ns.removeClass('hl-faded'); }
+      if (es && es.removeClass) { es.removeClass('hl-edge'); es.removeClass('hl-faded-edge'); }
+      if (!selectedId) return;
       const el = cy.getElementById(selectedId);
-      if (el && el.length) el.addClass('sel');
-    }
+      if (!el || !el.length) return;
+      el.addClass('sel');
+      if (!ns || !ns.forEach || !es || !es.forEach) return;
+      const nbIds = new Set();
+      const relEdgeIds = new Set();
+      es.forEach((e) => {
+        const s = e.data('source'), t = e.data('target');
+        if (s === selectedId || t === selectedId) {
+          nbIds.add(s); nbIds.add(t);
+          relEdgeIds.add(e.id());
+        }
+      });
+      nbIds.delete(selectedId);
+      ns.forEach((n) => {
+        if (n.id() === selectedId) return;
+        n.addClass(nbIds.has(n.id()) ? 'hl-nb' : 'hl-faded');
+      });
+      es.forEach((e) => {
+        e.addClass(relEdgeIds.has(e.id()) ? 'hl-edge' : 'hl-faded-edge');
+      });
+    };
+    if (typeof cy.batch === 'function') cy.batch(apply); else apply();
   }
 
   function closePop(clearSel) {
@@ -2587,7 +2673,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
     evt.target.removeClass('hovered');
     tipEl.classList.add('hidden');
   });
-  cy.on('dragstart drag', 'node', () => { lastDragTs = Date.now(); followNodeId = null; });
+  cy.on('dragstart drag', 'node', () => { lastDragTs = Date.now(); stopNodeRevealAnim(); });
   cy.on('dragfree free', 'node', () => { lastDragTs = Date.now(); tipEl.classList.add('hidden'); });
   cy.on('tap', 'node', (evt) => {
     if (Date.now() - lastDragTs < 150) return;
@@ -2595,30 +2681,37 @@ function renderEntityGraph(rootEl, refs, mentions) {
     if (!n) return;
     tipEl.classList.add('hidden');
     if (n.nodeType === 'item') {
+      stopNodeRevealAnim(); // 先冻结上一段未完成的避让动画，基于最新静止 pan 计算本次最小位移
+      cancelMountFit();     // 用户已点击节点开始交互，取消挂载延迟 fit 兜底
       closePop(false);
       selectedId = n.id;
       syncClassesFromPop();
-      followNodeId = n.id;
-      autoFitUntil = 0;
-      openNodeDetailById(n.nodeId); // 应用内直达真实详情面板（含已归档事项）
-      centerNodeInView(n.id);
-      // 抽屉 0.2s 展开动画结束后兜底居中一次（ResizeObserver 每帧也会保持居中）
-      setTimeout(() => { if (!destroyed && followNodeId === n.id) centerNodeInView(n.id); }, 240);
+      const detailEl = document.getElementById('detail');
+      const curD = detailEl ? detailEl.getBoundingClientRect().width : 0;
+      const curW = canvasBox.clientWidth; // Cytoscape 容器本体宽度，与 renderedBoundingBox 坐标系同源
+      openNodeDetailById(n.nodeId); // 应用内直达真实详情面板（含已归档事项）；同步给 #detail 加 .open
+      // #detail 是 #main(flex:1, min-width:0) 的兄弟，#main 吸收 #detail 的全部宽度增量
+      const targetW = curW - (DETAIL_OPEN_WIDTH - curD);
+      revealNodeIfOccluded(n.id, targetW); // 传图谱节点 id（n.id），非任务 nodeId
     } else {
-      followNodeId = null;
+      stopNodeRevealAnim();
       selectedId = n.id;
       syncClassesFromPop();
       openEntityPop(n); // 在实体节点旁边弹出出处浮层
     }
   });
   cy.on('tap', (evt) => {
-    if (evt.target === cy) { followNodeId = null; closePop(true); }
+    if (evt.target === cy) closePop(true);
   });
-  // 用户手动平移/缩放后取消单节点跟随；出处浮层与缩放平移/节点拖动实时保持锚定
+  // 用户手动平移/缩放画布立即中止避让动画；出处浮层实时保持锚定
   cy.on('pan zoom', (evt) => {
-    if (evt.originalEvent) followNodeId = null;
+    if (evt.originalEvent) { stopNodeRevealAnim(); cancelMountFit(); }
     if (popNodeId && !popEl.classList.contains('hidden')) positionPop(popNodeId);
   });
+  // Cytoscape 的滚轮缩放内部走 s.zoom({...}) 触发的 pan/zoom 事件不带 originalEvent，
+  // 必须在容器 DOM 的原生 wheel / pointerdown（capture）上直接停动画与取消延迟挂载 fit（程序性 cy.zoom/pan 不触发）
+  canvasBox.addEventListener('wheel', () => { stopNodeRevealAnim(); cancelMountFit(); }, { capture: true, passive: true });
+  canvasBox.addEventListener('pointerdown', () => { stopNodeRevealAnim(); cancelMountFit(); }, true);
   cy.on('position', 'node', (evt) => {
     if (popNodeId && evt.target.id() === popNodeId && !popEl.classList.contains('hidden')) positionPop(popNodeId);
   });
@@ -2842,7 +2935,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
   }
 
   /* 统一差量同步图谱元素：按 id 三方对账（移除消失的、保留的原位更新 data/classes 且不动 position、新增的补齐）。
-     fit 显式参数化：{ fit: false } 绝不清 followNodeId、绝不自动 fitGraph；仅当跟随节点已不在画布时才清 followNodeId。 */
+     fit 显式参数化：{ fit: false } 绝不自动 fitGraph；仅显式 { fit: true }（如 picker 勾选/全选）才 fit。 */
   let selFitTimer = null;
   function syncGraphElements({ fit = false } = {}) {
     if (destroyed) return;
@@ -2931,7 +3024,6 @@ function renderEntityGraph(rootEl, refs, mentions) {
     applyQueryStyles();
     updateStats();
 
-    if (followNodeId && !cy.getElementById(followNodeId).length) followNodeId = null;
     // 出处浮层同步：实体消失则关闭；仍存在则用最新 baseById 数据重建（刷新 __sources），恢复列表滚动与定位
     if (popNodeId && !popEl.classList.contains('hidden')) {
       const fresh = baseById.get(popNodeId);
@@ -2946,7 +3038,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
         positionPop(popNodeId);
       }
     }
-    if (fit) { followNodeId = null; fitGraph(); }
+    if (fit) fitGraph();
   }
 
   function refreshData(newRefs, newMentions) {
@@ -3008,10 +3100,9 @@ function renderEntityGraph(rootEl, refs, mentions) {
 
   const togglePicker = (open) => {
     pickerOpen = typeof open === 'boolean' ? open : !pickerOpen;
+    stopNodeRevealAnim();
     renderPicker();
-    cy.resize();
-    if (followNodeId) centerNodeInView(followNodeId);
-    else fitGraph();
+    resizeCanvasSync();
   };
   pickerEl.querySelector('.eg-pk-close').onclick = () => togglePicker(false);
   rootEl.querySelectorAll('[data-eg-pk-bulk]').forEach((btn) => {
@@ -3097,46 +3188,28 @@ function renderEntityGraph(rootEl, refs, mentions) {
       if (m === layoutState.mode) return;
       layoutState.mode = m;
       App._egLayout = m;
-      followNodeId = null;
       closePop(false);
       syncChips();
       runLayout({ randomize: m === 'fcose' });
     };
   });
+  // 工具栏任意操作（picker、图层、布局、适应视图、重新排版）开始时立即停住未完成的避让动画
+  rootEl.querySelector('.eg-toolbar').addEventListener('pointerdown', () => stopNodeRevealAnim(), true);
   rootEl.querySelector('[data-eg-act="picker"]').onclick = () => togglePicker();
-  rootEl.querySelector('[data-eg-act="fit"]').onclick = () => { followNodeId = null; fitGraph(); };
+  rootEl.querySelector('[data-eg-act="fit"]').onclick = () => { fitGraph(); };
   rootEl.querySelector('[data-eg-act="relayout"]').onclick = () => {
     closePop(false);
     runLayout({ randomize: true });
   };
 
-  // 详情抽屉开合或右侧任务列表开合都会改变画布宽度（不触发 window resize）：逐帧同步尺寸并保持居中/自适应
+  // 画布容器宽度变化（详情抽屉开合、任务列表开合、窗口缩放）只同步 Cytoscape 画布尺寸与浮层锚点，
+  // 不改变 pan/zoom、不自动居中、不自动 fit、绝不在 RO 内停动画（否则避让动画第一帧就会被 RO 自杀）。
   const ro = new ResizeObserver(() => {
     if (destroyed || !cy) return;
-    cy.resize();
-    if (followNodeId) centerNodeInView(followNodeId);
-    else if (Date.now() < autoFitUntil) fitGraph();
+    resizeCanvasSync();
     if (popNodeId && !popEl.classList.contains('hidden')) positionPop(popNodeId);
   });
   ro.observe(canvasHolder);
-  // 详情面板收起（无论是 ✕ 按钮还是代码调用 Detail.close()）→ 自动适应恢复后的完整视图
-  const detailEl = document.getElementById('detail');
-  let detailWasOpen = !!(detailEl && detailEl.classList.contains('open'));
-  const detailMo = new MutationObserver(() => {
-    if (destroyed || !detailEl) return;
-    const open = detailEl.classList.contains('open');
-    if (open === detailWasOpen) return;
-    detailWasOpen = open;
-    if (open) {
-      autoFitUntil = Date.now() + 240;
-    } else {
-      followNodeId = null;
-      autoFitUntil = Date.now() + 260;
-      fitGraph();
-      setTimeout(() => { if (!destroyed && !detailEl.classList.contains('open')) fitGraph(); }, 230);
-    }
-  });
-  if (detailEl) detailMo.observe(detailEl, { attributes: true, attributeFilter: ['class'] });
   // 主题切换时把新主题变量混色后重新应用到 Cytoscape 画布
   let themeTimer = null;
   const mo = new MutationObserver(() => {
@@ -3149,11 +3222,45 @@ function renderEntityGraph(rootEl, refs, mentions) {
   });
   mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });
 
+  /* 关闭详情面板（点 #d-close、程序化 Detail.close() 等所有移除 #detail.open 的入口）：
+     ① 立即取消选中与邻域高亮（复用点空白的 closePop(true)，搜索 dim 不受影响）；
+     ② 待抽屉 .2s 宽度展开动画结束后重新 fitGraph() 适应全宽画布（避免按过渡起点宽度算 fit 导致偏左）。
+     延迟 fit 复用 cancelMountFit：240ms 内用户点节点/拖拽/滚轮/缩放立即取消；240ms 内重新打开详情也取消。 */
+  const detailPanelEl = document.getElementById('detail');
+  let detailWasOpen = !!(detailPanelEl && detailPanelEl.classList.contains('open'));
+  if (detailPanelEl && detailPanelEl.classList && typeof MutationObserver === 'function') {
+    detailCloseMo = new MutationObserver(() => {
+      if (destroyed) return;
+      if (detailPanelEl.classList.contains('open')) {
+        detailWasOpen = true;
+        if (closeFitTimer) { clearTimeout(closeFitTimer); closeFitTimer = null; }
+        return;
+      }
+      if (!detailWasOpen) return; // 只在「从开到关」的真实关闭沿触发一次
+      detailWasOpen = false;
+      closePop(true);
+      if (closeFitTimer) clearTimeout(closeFitTimer);
+      closeFitTimer = setTimeout(() => {
+        closeFitTimer = null;
+        if (destroyed || !rootEl.isConnected || !cy) return;
+        if (typeof cy.destroyed === 'function' && cy.destroyed()) return;
+        if (detailPanelEl.classList.contains('open')) return;
+        fitGraph();
+      }, 240);
+    });
+    detailCloseMo.observe(detailPanelEl, { attributes: true, attributeFilter: ['class'] });
+  }
+
   renderPicker();
-  autoFitUntil = Date.now() + 300;
   cy.add(computeElements()); // 首次挂载全量入图后排版；后续数据/勾选刷新统一走 syncGraphElements 差量对账
   if (cy.nodes().unselectify) cy.nodes().unselectify();
   runLayout({ randomize: true });
+  // 若挂载瞬间 #detail 正处于 200ms 宽度开合过渡中，上面同步 runLayout 的 fit 用的是过渡起点宽度；
+  // 仅补一次延迟 fit 让初次全景对齐最终画布宽度（用户已手动 pan/zoom 或已点击节点时会被 cancelMountFit 取消）。
+  mountFitTimer = setTimeout(() => {
+    mountFitTimer = null;
+    if (!destroyed) fitGraph();
+  }, 240);
   syncSelectionState();
 
   const ctl = {
@@ -3163,7 +3270,6 @@ function renderEntityGraph(rootEl, refs, mentions) {
     whenIdle() { return layoutReady; },
     // 最小只读/调试句柄（供纯 Node 自测与协调者 E2E 验证闭包内状态，不影响业务逻辑）
     _debug: {
-      get followNodeId() { return followNodeId; },
       get popNodeId() { return popNodeId; },
       get selectedId() { return selectedId; },
       get orphan() { return state.orphan; },
@@ -3181,9 +3287,11 @@ function renderEntityGraph(rootEl, refs, mentions) {
       if (currentLayout) { try { currentLayout.stop(); } catch (e) {} currentLayout = null; }
       clearTimeout(themeTimer);
       clearTimeout(selFitTimer);
+      cancelMountFit();
+      stopNodeRevealAnim(); // 在 cy.destroy() 之前停止 core 动画（函数内判 cy.destroyed()）
       try { ro.disconnect(); } catch (e) {}
       try { mo.disconnect(); } catch (e) {}
-      try { detailMo.disconnect(); } catch (e) {}
+      try { if (detailCloseMo) detailCloseMo.disconnect(); } catch (e) {}
       try { if (cy) cy.destroy(); } catch (e) {}
     },
   };
