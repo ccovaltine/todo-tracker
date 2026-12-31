@@ -1188,6 +1188,22 @@ function tagBarHtml(mode) {
 function renderList() {
   normalizeTagFilter();
   const box = document.getElementById('task-list');
+  if (App.view === 'messages') {
+    destroyEntityGraph(); // 先销毁图谱 RAF/监听/DOM
+    box.classList.remove('tl-graph');
+    box.classList.add('msg-view');
+    const _dgsw = document.getElementById('dg-sum-wrap');
+    if (_dgsw) _dgsw.classList.add('hidden');
+    if (typeof window !== 'undefined' && window.PersonUI && window.PersonUI.renderMessagesInto) {
+      window.PersonUI.renderMessagesInto(box);
+    } else {
+      box.innerHTML = '<div class="empty-hint">消息库模块未加载</div>';
+    }
+    return;
+  }
+  box.classList.remove('msg-view', 'comms-view');
+  const _mdw0 = document.getElementById('msg-draft-wrap');
+  if (_mdw0) _mdw0.classList.add('hidden');
   if (App.view === 'entity') {
     // 图谱 Tab 已运行时只做数据增量刷新：避免详情面板收起/标题编辑触发的 renderList 销毁画布、丢失视角与选中状态
     if (entityTab() === 'graph' && App._egActiveCtl && !App._egActiveCtl._cy.destroyed() && document.getElementById('eg-root')) {
@@ -1251,20 +1267,28 @@ function renderSidebar() {
   document.getElementById('count-archived').textContent = App.state.roots.filter((r) => r.archived).length;
   document.getElementById('stats').innerHTML =
     `今日待办主项 <b>${todayN}</b> 项<br>逾期 <b>${overdue}</b> 项<br>进行中主项 <b>${roots}</b> · 分项 <b>${act.length - roots}</b>`;
+  const _cmEl = document.getElementById('count-messages');
+  if (_cmEl) {
+    const _pes = Array.isArray(App.state && App.state.personEntries) ? App.state.personEntries : [];
+    let _dc = 0;
+    for (const _e of _pes) { if (_e && _e.kind === 'dialogue') _dc++; }
+    _cmEl.textContent = _dc ? String(_dc) : '';
+  }
 }
 let _sumSyncKey = '';
 /* 工具栏随视图同步（不依赖只能从侧边栏进入）：实体视图有自己的筛选栏，隐藏全局搜索/级别/高亮/FAB */
 function syncToolbarForView() {
   document.getElementById('view-title').textContent =
-    { today: '今日', active: '进行中', archived: '已归档', entity: '实体', digest: '动态' }[App.view] || '';
-  const special = App.view === 'archived' || App.view === 'digest' || App.view === 'entity';
+    { today: '今日', active: '进行中', archived: '已归档', entity: '实体', digest: '动态', messages: '通讯记录' }[App.view] || '';
+  const isMessages = App.view === 'messages';
+  const special = App.view === 'archived' || App.view === 'digest' || App.view === 'entity' || isMessages;
   document.getElementById('fab-wrap').classList.toggle('hidden', special);
   document.getElementById('fab-panel').classList.add('hidden');
   const isDigest = App.view === 'digest';
   const isEntity = App.view === 'entity';
-  document.getElementById('filter-priority').classList.toggle('hidden', isDigest || isEntity);
-  document.getElementById('filter-highlight').classList.toggle('hidden', isDigest || isEntity);
-  document.getElementById('search').classList.toggle('hidden', isEntity);
+  document.getElementById('filter-priority').classList.toggle('hidden', isDigest || isEntity || isMessages);
+  document.getElementById('filter-highlight').classList.toggle('hidden', isDigest || isEntity || isMessages);
+  document.getElementById('search').classList.toggle('hidden', isEntity || isMessages);
 }
 function refresh() {
   computeTodayFlags();
@@ -1277,6 +1301,7 @@ function refresh() {
   else { renderList(); document.getElementById('dg-sum-wrap').classList.add('hidden'); }
   renderPinboard();
   renderSidebar();
+  if (typeof window !== 'undefined' && window.PersonUI && window.PersonUI.syncForView) window.PersonUI.syncForView(App.view);
 }
 
 /* ---------- 「实体」视图（引用 #URL / 提及 @token / 图谱 三个 Tab） ---------- */
@@ -1337,8 +1362,8 @@ function renderEntityView() {
         ? '在标题、备注或等待对象中写 <b>#https://…</b> 即自动收录引用；同一链接多次出现自动合并，跨仓库同编号 PR 自动带 org/repo 前缀。'
         : tab === 'mentions'
           ? '在标题、备注或等待对象（waiting_on）中写 <b>@人名</b> 即自动收录提及；邮箱里的 @域名（如 name@huawei.com）不计入。'
-          : '事项节点连接其标题、备注、等待对象里出现的 #链接 与 @人名；<b>点事项原位查看详情</b>，点实体在节点旁查看出处；「任务列表」可勾选展示事项。'}</div>
-      ${tab === 'graph' ? '<div id="eg-root"></div>' : '<div id="entity-cards"></div>'}
+          : '事项节点连接其标题、备注、等待对象里出现的 #链接 与 @人名；<b>点事项原位查看详情</b>，点实体在节点旁查看出处；「任务列表」可勾选展示事项。'}${tab === 'mentions' ? '<button type="button" class="ec-btn" data-ent-open-comms="">前往「通讯记录」查看人物 ›</button>' : ''}</div>
+      ${tab === 'graph' ? '<div id="eg-root"></div>' : '<div id="entity-cards"></div><div id="mentionless-sec"></div>'}
     </div>`;
   const cardsBox = document.getElementById('entity-cards');
   const drawCards = () => {
@@ -1370,6 +1395,7 @@ function renderEntityView() {
             <span class="ec-mention-pill">${esc(m.label)}</span>
             <span class="ec-count" title="提及 ${m.count} 处">提及 ${m.count} 处</span>
             <span class="ec-time">${m.lastAt ? '最近 ' + fmtTs(m.lastAt) : ''}</span>
+            <button type="button" class="ec-btn" data-ent-open-comms="${esc(m.token)}">通讯记录 ›</button>
           </div>
           <div class="es-list">${m.sources.map((s, i) => entitySourceHtml(s, i)).join('')}</div>
         </div>`).join('')
@@ -1400,7 +1426,32 @@ function renderEntityView() {
       row.onclick = openSrc;
       row.onkeydown = (ev) => { if (ev.key === 'Enter' && ev.target === row) { ev.preventDefault(); openSrc(); } };
     });
+    // 纯档案人物卡已迁入「通讯记录」左栏；#mentionless-sec 保持空占位（不使用 .entity-card 类）
+    const ms = document.getElementById('mentionless-sec');
+    if (ms) ms.innerHTML = '';
   };
+  const openCommsConversation = (token) => {
+    const navBtn = document.querySelector('.nav-item[data-view="messages"]');
+    if (navBtn) navBtn.click();
+    else { App.view = 'messages'; refresh(); }
+    try {
+      document.dispatchEvent(new CustomEvent('personui:select-conversation', { detail: { token: String(token || '') } }));
+    } catch (err) {
+      if (window.PersonUI && window.PersonUI.renderMessagesInto) {
+        window.PersonUI.renderMessagesInto(document.getElementById('task-list'));
+      }
+    }
+  };
+  if (!box.__pmEntCommsJumpBound) {
+    box.__pmEntCommsJumpBound = true;
+    box.addEventListener('click', (ev) => {
+      if (!ev || !ev.target || typeof ev.target.closest !== 'function') return;
+      const btn = ev.target.closest('[data-ent-open-comms]');
+      if (!btn || !box.contains(btn)) return;
+      ev.stopPropagation();
+      openCommsConversation(btn.getAttribute('data-ent-open-comms') || '');
+    });
+  }
   let egCtl = null;
   if (tab === 'graph') {
     egCtl = renderEntityGraph(document.getElementById('eg-root'), refs, mentions);
@@ -2600,6 +2651,7 @@ function renderEntityGraph(rootEl, refs, mentions) {
       <div class="eg-pop-sub">${n.nodeType === 'mention' ? '@人名 实体' : n.nodeType === 'pr' ? 'PR 引用实体' : '链接引用实体'}</div>
       ${n.url ? `<div class="eg-pop-url" title="${esc(n.url)}">${esc(n.url)}</div>` : ''}
       <div class="eg-pop-meta"><span>出现 <b>${n.count || 0}</b> 处</span>${n.lastAt ? `<span>最近 ${esc(fmtTs(n.lastAt))}</span>` : ''}</div>
+      ${n.nodeType === 'mention' ? '<div class="eg-pop-acts"><button type="button" class="ec-btn" data-egp="person">查看人物档案</button></div>' : ''}
       ${n.url ? `<div class="eg-pop-acts">
         <button class="ec-btn" data-egp="open">打开</button>
         <button class="ec-btn" data-egp="copy">复制链接</button>
@@ -2620,6 +2672,11 @@ function renderEntityGraph(rootEl, refs, mentions) {
     if (copyBtn) copyBtn.onclick = async () => {
       try { await navigator.clipboard.writeText(n.url); toast('已复制链接'); }
       catch (err) { toast('复制失败，请手动复制'); }
+    };
+    const personBtn = popEl.querySelector('[data-egp="person"]');
+    if (personBtn) personBtn.onclick = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      if (window.PersonUI && window.PersonUI.openPersonFromToken) window.PersonUI.openPersonFromToken(n.token || '');
     };
     popEl.querySelectorAll('.es-row').forEach((row) => {
       const openSrc = () => {
@@ -3640,6 +3697,7 @@ function bindPaste() {
     const files = [];
     for (const it of items) if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); }
     if (!files.length) return; // 无文件（纯文本）→ 默认行为
+    if (window.PersonUI && window.PersonUI.blockPasteIfInside && window.PersonUI.blockPasteIfInside(e)) { e.preventDefault(); toast('人物记录与消息起草暂不支持添加附件'); return; }
     if (isWriteLocked()) { e.preventDefault(); toast('当前处于写保护状态，已忽略图片/文件粘贴'); return; }
     const ae = document.activeElement;
     const inComposer = !!ae && ae.id === 'cmp-text';
@@ -3768,13 +3826,14 @@ function renderDigest() {
   wrap.innerHTML = summaryBoxHtml(dayEvents(App.digestDate).length > 0); // 总结框按未过滤的当日事件显隐，不受搜索/分类筛选清空影响
   wrap.classList.toggle('hidden', !wrap.innerHTML); // 无动态的日子不显示悬浮框
   const llmPop = document.getElementById('llm-pop');
-  if (llmPop && !llmPop.classList.contains('hidden')) positionLLMPop(llmPop, null); // 重绘后把弹层重新贴回最新的 ⚙ 按钮（按钮消失则收起）
+  if (llmPop && !llmPop.classList.contains('hidden')) positionLLMPop(llmPop, _llmAnchorTrigger || null); // 重绘后把弹层重新贴回最新的 ⚙ 按钮（按钮消失则收起）
   // 已结束的日期：首次查看且尚无总结 → 后台自动生成一次
   if (!isWriteLocked() && all.length && App.digestDate < today && App.sums[App.digestDate] == null
       && !App._sumTried.has(App.digestDate)) {
     App._sumTried.add(App.digestDate);
     generateSummary(App.digestDate);
   }
+  if (typeof window !== 'undefined' && window.PersonUI && window.PersonUI.syncForView) window.PersonUI.syncForView(App.view);
 }
 
 /* ---------- LLM 当日总结（动态视图底部悬浮框）---------- */
@@ -3946,14 +4005,14 @@ async function openLLMPop(trigger) {
     ? (spRaw.includes('{记录}') ? { mode: 'tpl', tail: '', tpl: spRaw } : { mode: 'tail', tail: spRaw, tpl: '' })
     : (spRaw || { mode: 'tail', tail: '', tpl: '' });
   pop.innerHTML = `
-    <div class="llm-title">模型 API（用于当日总结）</div>
+    <div class="llm-title">模型 API 配置</div>
     <div class="llm-note">${det
       ? `当前使用 <b>${esc(det.source)}</b> 的配置（${esc(det.model || det.base)}）。保存后写入本应用的 <b>settings.json</b>（与 Claude Code 配置同构）并优先生效；全部清空保存则删除该文件、恢复自动检测。`
       : '未检测到 CC-Switch / Claude Code 配置，可填写任意 Anthropic 兼容接口（保存到本应用的 settings.json，data.json 不含 API Key）。'}</div>
     <label>接口地址 Base URL<input id="llm-base" type="text" placeholder="https://… " value="${esc(v('base'))}"></label>
     <label>API Key<input id="llm-key" type="password" placeholder="${esc(manual ? 'sk-…' : (det ? '自动检测生效中，留空则不修改 API 配置' : 'sk-…'))}" value="${esc(v('key'))}"></label>
     <label>模型<input id="llm-model" type="text" placeholder="如 glm-5.3" value="${esc(v('model'))}"></label>
-    <label>总结提示词</label>
+    <label>总结提示词（仅用于动态视图当日总结）</label>
     <div class="dg-seg sum-pmode">
       <button type="button" data-pmode="tail">模式一 · 只改输出要求</button>
       <button type="button" data-pmode="tpl">模式二 · 完全自定义</button>
@@ -4044,11 +4103,23 @@ function closeLLMPop() {
 }
 
 // 锚定弹层定位：保证不遮挡触发按钮，并选离按钮最近的一侧（上/左/下/右）放置，附小三角指向按钮
+function llmAnchorUsable(el) {
+  if (!el || el.isConnected === false) return false;
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+  if (typeof el.closest === 'function') {
+    try {
+      if (el.closest('.hidden')) return false;
+      const dr = el.closest('#person-drawer');
+      if (dr && (!dr.classList || !dr.classList.contains('pd-open'))) return false;
+    } catch (_) {}
+  }
+  return true;
+}
 function positionLLMPop(pop, trigger) {
   // renderDigest() 会重建总结卡片从而替换 ⚙ 按钮；定位时优先取当前 DOM 中的最新触发按钮，避免锚到游离旧节点跳到左上角
-  let anchor = trigger && trigger.isConnected ? trigger : null;
+  let anchor = llmAnchorUsable(trigger) ? trigger : null;
   if (!anchor) anchor = document.querySelector('#dg-sum-wrap [data-sum="cfg"]');
-  if (!anchor || !anchor.isConnected) { closeLLMPop(); return; }
+  if (!llmAnchorUsable(anchor)) { closeLLMPop(); return; }
   _llmAnchorTrigger = anchor;
   trigger = anchor;
   const r = trigger.getBoundingClientRect();
@@ -4182,7 +4253,7 @@ function bindDigest() {
     const p = document.getElementById('llm-pop');
     if (!p || p.classList.contains('hidden')) return;
     if (!e.target.isConnected) return;
-    if (!p.contains(e.target) && !e.target.closest('[data-sum="cfg"]')) closeLLMPop();
+    if (!p.contains(e.target) && !e.target.closest('[data-sum="cfg"]') && !e.target.closest('[data-llm-cfg]')) closeLLMPop();
   });
   list.addEventListener('click', (e) => {
     if (App.view !== 'digest') return;
@@ -4219,7 +4290,7 @@ function bindDigest() {
   });
   window.addEventListener('resize', () => {
     const p = document.getElementById('llm-pop');
-    if (p && !p.classList.contains('hidden')) positionLLMPop(p, null);
+    if (p && !p.classList.contains('hidden')) positionLLMPop(p, _llmAnchorTrigger || null);
   });
 }
 
@@ -4231,12 +4302,14 @@ function clearDropHint() {
 function bindDnd() {
   const list = document.getElementById('task-list');
   list.addEventListener('dragstart', (e) => {
+    if (App.view === 'messages') return;
     const row = e.target.closest('.task'); if (!row || row.classList.contains('addchild-row')) return;
     App.dragId = row.dataset.id;
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', App.dragId);
   });
   list.addEventListener('dragover', (e) => {
+    if (App.view === 'messages') return;
     e.preventDefault();
     clearDropHint();
     App.dropTarget = null;
@@ -4256,6 +4329,7 @@ function bindDnd() {
     e.dataTransfer.dropEffect = 'move';
   });
   list.addEventListener('drop', (e) => {
+    if (App.view === 'messages') return;
     e.preventDefault();
     const target = App.dropTarget;
     App.dropTarget = null;
@@ -4302,6 +4376,7 @@ function bindEvents() {
 
   document.getElementById('task-list').addEventListener('click', (e) => {
     if (document.getElementById('confirm-ov')?.classList.contains('show')) return;
+    if (App.view === 'messages') return;
     const tagBtn = e.target.closest('[data-atag]'); // 标签筛选（今日 / 进行中 / 归档视图通用）
     if (tagBtn) {
       const t = tagBtn.dataset.atag || null;
@@ -4400,6 +4475,30 @@ function bindEvents() {
   document.addEventListener('click', (e) => {
     if (!fabPanel.classList.contains('hidden') && !e.target.closest('#fab-wrap')) closeFab();
   });
+
+  // 人物模块唯一 Esc capture 监听（app.js:307 位于前 346 行红线内，备份清草稿改由下方纯监听完成）
+  let _pendingBkRestore = false;
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    _pendingBkRestore = false;
+    if (window.PersonUI && window.PersonUI.handleEscapeCapture) window.PersonUI.handleEscapeCapture(e);
+  }, true);
+  // 备份恢复前清人物草稿：点「恢复」置标记，在确认框点「确认恢复」时同步 removeItem（capture 阶段早于 uiConfirm 的 b.onclick 移除 .show 与后续 reload）；
+  // 取消确认框、按 Esc、点空白或其它按钮只复位标记、绝不清草稿；普通 location.reload() 不受影响
+  document.addEventListener('click', (e) => {
+    const tg = e.target;
+    if (!tg || typeof tg.closest !== 'function') return;
+    if (tg.closest('[data-bk-act="do-restore"]')) { _pendingBkRestore = true; return; }
+    if (!_pendingBkRestore) return;
+    const ov = document.getElementById('confirm-ov');
+    if (ov && ov.classList && ov.classList.contains('show') && tg.closest('#confirm-ov')) {
+      const btn = tg.closest('button');
+      if (btn && (btn.textContent || '').trim() === '确认恢复') {
+        try { localStorage.removeItem('jx_person_drafts_v1'); } catch (_) {}
+      }
+    }
+    _pendingBkRestore = false;
+  }, true);
 }
 
 /* ---------- 旧数据迁移 v1(tasks+subtasks) -> v2(树) ---------- */
@@ -4740,6 +4839,42 @@ async function finishStartupAfterLoad() {
   }
   if (!Theme.byId(App.state.settings.theme)) App.state.settings.theme = 'light';
   if (!App.digestDate) App.digestDate = todayStr();
+  if (window.PersonUI && window.PersonUI.init) window.PersonUI.init({
+    Core,
+    esc: (s) => esc(s),
+    toast: (msg) => toast(msg),
+    uiConfirm: (msg, opts) => uiConfirm(msg, opts),
+    save: () => save(),
+    saveNow: () => saveNow(),
+    isWriteLocked: () => isWriteLocked(),
+    getState: () => App.state,
+    getView: () => App.view,
+    setView: (v) => { App.view = v; },
+    getTask: (id) => getTask(id),
+    openNodeDetailById: (id) => openNodeDetailById(id),
+    getMentions: () => Core.collectMentionIndex(App.state.roots, App.state.eventLog),
+    buildNodeTitleMap: () => {
+      const m = new Map();
+      const walk = (nodes) => {
+        if (!Array.isArray(nodes)) return;
+        for (const n of nodes) {
+          if (!n || typeof n !== 'object') continue;
+          m.set(String(n.id), String(n.title || ''));
+          if (Array.isArray(n.children)) walk(n.children);
+        }
+      };
+      walk(App.state && App.state.roots);
+      return m;
+    },
+    refreshList: () => refresh(),
+    renderSidebar: () => renderSidebar(),
+    llmSummarize: (o) => window.api.llmSummarize(o),
+    llmDetect: () => window.api.llmDetect(),
+    openLLMPop: (btn) => openLLMPop(btn),
+    closeLLMPop: () => closeLLMPop(),
+    positionLLMPop: (pop, trig) => positionLLMPop(pop, trig),
+    closeCtxMenu: () => { if (typeof closeCtxMenu === 'function') closeCtxMenu(); else { const m = document.getElementById('ctx-menu'); if (m) m.classList.add('hidden'); } },
+  });
   if (App._booted) {
     buildIndex();
     Theme.applyById(App.state.settings.theme);
